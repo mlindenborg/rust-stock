@@ -8,6 +8,66 @@ Everything here follows the build specification in `rust_news_trading_poc_spec.m
 The user stories live in Jira under epic
 [SS-1](https://pintle.atlassian.net/browse/SS-1).
 
+## Governing documents
+
+Read the relevant section before implementing. Where documents disagree, the addendum wins and
+says so explicitly in its section 0.
+
+| Document | Role |
+|---|---|
+| `rust_news_trading_poc_spec.md` | Base specification — architecture, layout, gates, phases |
+| `rust_news_trading_optimization_training_scaling.md` | Addendum — speed optimization, local model training, multi-stock scaling |
+| `virtual_stock_market_for_poc.md` | Source for the simulator requirements |
+
+A companion OpenCode skill (`rust-news-trading`) encodes the same invariants as a checklist,
+including the **mandatory code review that follows finishing every user story**. It exists so the
+project's rules survive a context reset.
+
+## Speed is the KPI — measured correctly
+
+Speed is the goal, and also the easiest thing here to measure wrongly. Three clocks, always
+reported separately:
+
+1. `t_provider` — when the provider emitted the event (wall clock, provider clock).
+2. `t_receive` — when we got it (application-side).
+3. Local elapsed — monotonic, `std::time::Instant`. Never wall clock.
+
+A local p95 quoted without the provider-delay p95 beside it is not a result. Provider delivery
+delay will likely exceed all local processing combined, so a fast local p95 can still be a losing
+strategy. Benchmark on a cloud VM close to the broker's API endpoints with `chrony` time sync, not
+from a workstation across an ocean.
+
+### Hot-path invariants
+
+These are review blockers, not style nits:
+
+- **No generative LLM in the hot path.** Teacher runs offline; the student is a small int8
+  classifier plus an inspectable decision model.
+- **Hard gates run first and the model cannot override them.** The model may veto or confirm a
+  trade that already passed the gates.
+- **Nothing on the order path awaits a DB write, log flush or metric export.** Bounded channels to
+  a dedicated writer.
+- **No allocation-heavy work, no DNS, no TLS handshake between event receive and order submit.**
+  Connect and authenticate before the open.
+- **Point-in-time correctness is mandatory.** No lookahead bias anywhere in the features.
+- **Paper is the default.** Live requires `POC_ARM_LIVE=1` in the same shell.
+- **Version everything** — teacher prompt, teacher model, student weights, decision model, feature
+  schema, config. Every decision records the versions used.
+
+## Working agreement
+
+1. Read the referenced spec and addendum sections before implementing.
+2. Implement the smallest thing that satisfies the criteria.
+3. `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test` —
+   all three green before review.
+4. **Code review over the diff, then fix what it finds.** Correctness, best practice, and an
+   explicit over-engineering pass.
+5. Only then move the Jira story to Done, with a comment recording what was done and what was
+   deliberately deferred.
+
+No story reaches Done with the build commands unverified. If the environment cannot run them,
+say so in the comment and leave the story In Progress.
+
 ## Safety defaults
 
 | Rule | Value |
