@@ -1,0 +1,38 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Secrets — never commit credentials (spec §10)
+.env
+.env.*
+!.env.example
+
+# Generated caches (spec §11: data/cache is generated, never committed)
+/data/cache/*
+!/data/cache/.gitkeep
+
+# Licensed datasets must never be committed
+data/licensed/
+*.h5
+*.parquet
+*.pb
+*.feather
+
+# Replay fixtures are small and synthetic; data/fixtures is tracked
+# but keep large dumps out.
+/data/fixtures/*.csv.gz
+/data/fixtures/*.jsonl.gz
+
+# SQLite audit store (local only)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

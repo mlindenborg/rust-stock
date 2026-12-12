@@ -1,0 +1,10 @@
+# Toolchain pin required by SS-6 acceptance criterion 1 ("cargo build,
+# cargo clippy ... and cargo test all pass on a clean checkout using the
+# pinned toolchain").
+#
+# `channel = "stable"` pins the stable channel; rustup will refuse to build with
+# a nightly or beta toolchain. When the team decides to freeze an exact version,
+# replace `stable` with e.g. "1.100.1" and re-run `cargo +stable build`.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,16 @@
+# Risk limits (spec §11, §10).
+#
+# These are hard caps enforced by src/risk. They are intentionally small for the
+# POC: one position, a few hundred USD, five-minute max holding time.
+
+max_holding_secs = 300            # spec: 5-minute max holding target
+max_positions = 1                 # POC allows a single concurrent position
+max_capital_per_trade = 10000.0   # paper-simulation notional cap
+max_price_bump_pct = 0.5          # allowed slippage above ask (spec §7)
+max_shares = 100                  # hard share cap per order
+max_orders_per_minute = 10        # rate limit across all submissions
+
+# Cooldown enforced after repeated order failures, to stop a runaway loop.
+[circuit_breaker]
+failure_threshold = 3
+cooldown_secs = 60

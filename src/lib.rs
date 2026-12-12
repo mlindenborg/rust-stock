@@ -1,0 +1,56 @@
+//! # rust_news_trading_poc
+//!
+//! A small, measurable Rust application that:
+//! 1. Captures news and quote streams,
+//! 2. Evaluates a deterministic rule set on each qualifying event,
+//! 3. Submits orders (paper by default), and
+//! 4. Manages exits with a five-minute maximum holding target.
+//!
+//! ## Safety defaults
+//!
+//! - Paper trading only unless explicitly armed for live via config plus the
+//!   arming procedure (spec §10).
+//! - No ML anywhere in the critical path during the POC.
+//! - All latency targets are measured application-side only (spec §9).
+//!
+//! ## Module map (spec §11)
+//!
+//! | Module | Responsibility |
+//! |---|---|
+//! | [`model`] | Domain types: event, quote, decision, order, position, symbol |
+//! | [`feeds`] | News and market-data capture, plus the reconnect policy |
+//! | [`cache`] | Instrument reference data and precomputed feature snapshots |
+//! | [`strategy`] | Symbol resolution, event qualification, deterministic evaluation |
+//! | [`risk`] | Hard sizing limits, pre-trade market checks, circuit breaker |
+//! | [`execution`] | Broker and provider-adapter seams, order tracking, idempotency |
+//! | [`positions`] | Position tracking and the exit policy |
+//! | [`persistence`] | Audit schema and the off-critical-path writer |
+//! | [`telemetry`] | Latency percentiles and structured logging |
+//! | [`config`] | File + environment configuration |
+//! | [`clock`] | Monotonic timestamps for durations |
+//! | [`engine`] | The event loop that orders the layers |
+//!
+//! See `README.md` for deviations from spec §11.
+
+pub mod cache;
+pub mod clock;
+pub mod config;
+pub mod engine;
+pub mod execution;
+pub mod feeds;
+pub mod model;
+pub mod persistence;
+pub mod positions;
+pub mod risk;
+pub mod strategy;
+pub mod telemetry;
+
+pub use config::{AppConfig, CliConfig};
+pub use engine::Engine;
+pub use feeds::market_data::{HttpQuoteFeed, MarketDataFeed, MarketDataOptions};
+pub use feeds::news::{HttpPollFeed, NewsFeed, NewsFeedOptions, WsFeed};
+pub use model::{NewsEvent, Order, Position, Quote, RuleDecision, Symbol};
+pub use strategy::Evaluator;
+
+/// Crate version, for startup logs and `--version`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

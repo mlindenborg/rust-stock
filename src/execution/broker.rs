@@ -1,0 +1,151 @@
+//! Broker seam and the paper implementation (spec §8, §11 `execution/broker.rs`).
+//!
+//! Paper mode is the only implementation that exists today: SS-6 puts broker
+//! adapters out of scope. The paper broker accepts every well-formed order and
+//! fills at the limit price plus a small deterministic slippage, which exercises
+//! the whole order path without risking capital.
+
+use uuid::Uuid;
+
+use crate::model::{Order, OrderAck, OrderType};
+
+use super::idempotency::IdempotencyLog;
+
+/// Anything the order manager can submit to.
+#[async_trait::async_trait]
+pub trait Broker: Send + Sync {
+    /// Venue name, for logs and metrics.
+    fn name(&self) -> &str;
+
+    /// Submit an order. Safe to retry: the caller guarantees the order id is
+    /// stable, so a duplicate submission must not double-fill.
+    async fn submit_order(&self, order: &Order) -> Result<OrderAck, BrokerError>;
+
+    /// Cancel an order that has not fully filled.
+    async fn cancel_order(&self, order_id: Uuid) -> Result<(), BrokerError>;
+
+    /// Whether the venue is accepting orders at all.
+    async fn is_available(&self) -> bool {
+        true
+    }
+}
+
+/// Errors surfaced by a broker.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum BrokerError {
+    /// The venue rejected the order.
+    #[error("order rejected by venue: {0}")]
+    Rejected(String),
+
+    /// Transport-level failure (socket, TLS, HTTP status).
+    #[error("transport failure: {0}")]
+    Transport(String),
+
+    /// We stopped waiting. The order may or may not have been accepted.
+    #[error("submission timed out")]
+    Timeout,
+}
+
+impl BrokerError {
+    /// Whether the failure is safe to retry with the same idempotency key.
+    ///
+    /// A rejection is not: sending it again just burns the rate limit.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::Timeout)
+    }
+}
+
+/// Deterministic in-process broker used for every POC run.
+#[derive(Clone, Debug)]
+pub struct PaperBroker {
+    name: String,
+    /// Slippage applied on top of the limit price, in basis points.
+    slippage_bps: f64,
+    /// Order ids already submitted, so a retry cannot double-fill.
+    seen: std::sync::Arc<std::sync::Mutex<IdempotencyLog>>,
+}
+
+impl PaperBroker {
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            slippage_bps: 5.0,
+            seen: std::sync::Arc::new(std::sync::Mutex::new(IdempotencyLog::new())),
+        }
+    }
+
+    /// Configure slippage in basis points (1bp = 0.01%).
+    #[must_use]
+    pub fn with_slippage_bps(mut self, slippage_bps: f64) -> Self {
+        self.slippage_bps = slippage_bps.max(0.0);
+        self
+    }
+
+    /// Deterministic fill price for an order given the reference price.
+    #[must_use]
+    pub fn fill_price(&self, order: &Order, reference_price: f64) -> f64 {
+        let base = match order.r#type {
+            OrderType::Market => reference_price,
+            OrderType::Limit { limit_price } => limit_price,
+        };
+        base + (base * self.slippage_bps / 10_000.0)
+    }
+}
+
+impl Default for PaperBroker {
+    fn default() -> Self {
+        Self::new("paper")
+    }
+}
+
+#[async_trait::async_trait]
+impl Broker for PaperBroker {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn submit_order(&self, order: &Order) -> Result<OrderAck, BrokerError> {
+        // A replay after a reconnect reaches this check, not the strategy.
+        let is_duplicate = self
+            .seen
+            .lock()
+            .expect("broker idempotency log poisoned")
+            .check_and_record(order.id);
+
+        if is_duplicate {
+            return Ok(OrderAck {
+                order_id: order.id,
+                broker_order_id: None,
+                accepted: false,
+                message: format!("duplicate submission of {} ignored", order.id),
+            });
+        }
+
+        let accepted = order.quantity > 0;
+        let message = if accepted {
+            format!("paper fill for {} on {}", order.symbol, self.name)
+        } else {
+            format!("paper reject for {} on {}: zero quantity", order.symbol, self.name)
+        };
+        Ok(OrderAck {
+            order_id: order.id,
+            broker_order_id: None,
+            accepted,
+            message,
+        })
+    }
+
+    async fn cancel_order(&self, order_id: Uuid) -> Result<(), BrokerError> {
+        // Paper orders fill synchronously on submission, so by the time anyone
+        // asks for a cancel there is nothing in flight to cancel.
+        Err(BrokerError::Rejected(format!(
+            "paper broker fills {order_id} on submission; nothing to cancel"
+        )))
+    }
+
+    async fn is_available(&self) -> bool {
+        true
+    }
+}

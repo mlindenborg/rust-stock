@@ -1,0 +1,59 @@
+[package]
+name = "rust_news_trading_poc"
+version = "0.1.0"
+edition = "2024"
+description = "News-driven stock trading POC — paper trading, deterministic rules, p95 <= 1s latency target"
+publish = false
+
+# Dependency set follows spec §4 as required by SS-6 ("Repo skeleton, workspace
+# layout and pinned Rust toolchain"). Transitive versions are pinned by the
+# committed Cargo.lock.
+
+[dependencies]
+# --- Core set required by SS-6 (spec §4) -------------------------------------
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+# WebSockets (live feed streams)
+tokio-tungstenite = "0.26"
+# HTTP client. Rustls only — no OpenSSL / SChannel / system trust store (spec §4).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Logging and metrics
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# Audit store: SQLite via sqlx in WAL mode (spec §4, §10)
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "macros",
+    "migrate",
+] }
+# Configuration: file + environment variables, never secrets in source control
+config = { version = "0.14", default-features = false, features = ["toml"] }
+# Time handling. Wall-clock timestamps still use chrono in the existing domain
+# types; see README "Dependency notes".
+time = { version = "0.3", features = ["serde", "macros", "formatting"] }
+
+# --- Required by modules that already exist ---------------------------------
+async-trait = "0.1"                         # async methods in the feed traits
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }  # CLI parsing
+toml = "0.8"                                # config/ TOML documents
+thiserror = "2"                             # typed error enums
+anyhow = "1"                                # main() error handling
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+mockall = "0.13"
+wiremock = "0.6"
+
+[[bin]]
+name = "rust-news-trading-poc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

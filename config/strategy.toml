@@ -1,0 +1,46 @@
+# Strategy configuration (spec §11).
+#
+# Loaded by AppConfig::load() together with risk.toml and instruments.toml.
+# Every value can be overridden by an environment variable with the POC_ prefix
+# and "__" as the section separator. Secrets come from the environment, never
+# from this file (spec §4).
+
+trading_mode = "paper"             # paper | live — "live" requires arming (spec §10)
+enable_virtual_exchange = false   # deterministic simulator for replay / stress tests
+
+# Wall-clock mode: "live" uses real feeds, "replay" uses data/fixtures.
+market_data_mode = "live"         # live | replay
+
+[feeds.news]
+url = "https://api.example.com/v1/news"
+api_key = ""                      # set via NEWS_API_KEY, never here
+polling_interval_ms = 1000
+
+[feeds.quotes]
+url = "wss://stream.example.com/quotes"
+api_key = ""                      # set via QUOTE_API_KEY, never here
+symbols = ["AAPL", "MSFT"]
+
+[latency_targets]
+p95_ms = 1000                     # spec target: p95 <= 1s
+p99_ms = 3000
+
+# Headline tokens that must appear for an event to qualify (spec §7).
+news_keywords = [
+    "earnings",
+    "guidance",
+    "downgrade",
+    "upgrade",
+    "lawsuit",
+    "investigation",
+    "merger",
+    "acquire",
+    "FDA",
+    "recall",
+]
+
+# Pre-trade safety gates (spec §10).
+[pre_trade]
+max_spread_pct = 0.5             # skip if bid/ask spread exceeds this % of mid
+max_quote_age_ms = 500           # skip if the quote is staler than this
+min_fill_ratio = 0.8             # paper fills below this ratio are treated as rejects

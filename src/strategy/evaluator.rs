@@ -1,0 +1,200 @@
+//! Deterministic BUY / NO-BUY evaluation (spec §7, §11 `strategy/evaluator.rs`).
+//!
+//! The rules are deliberately transparent: every gate is a named, readable
+//! threshold and every outcome carries a [`ReasonCode`] plus detail. No ML, no
+//! hidden weights, no lookahead — replaying the same inputs replays the same
+//! decisions.
+
+use crate::model::{NewsEvent, Position, Quote, RuleDecision};
+
+use super::event_filter::EventFilter;
+use super::reason_codes::ReasonCode;
+
+/// Tunable thresholds. Kept as a struct so a calibration sweep (spec §13
+/// Phase 2) can vary them without touching the gate logic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EvaluatorThresholds {
+    pub min_abs_sentiment: f64,
+    pub max_price_bump_pct: f64,
+    pub max_shares: u32,
+}
+
+impl Default for EvaluatorThresholds {
+    fn default() -> Self {
+        Self {
+            min_abs_sentiment: 0.5,
+            max_price_bump_pct: 3.0,
+            max_shares: 100,
+        }
+    }
+}
+
+/// Applies the qualification filter and the scoring gates.
+#[derive(Clone, Debug)]
+pub struct Evaluator {
+    filter: EventFilter,
+    thresholds: EvaluatorThresholds,
+}
+
+impl Evaluator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            filter: EventFilter::default(),
+            thresholds: EvaluatorThresholds::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_filter(mut self, filter: EventFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    #[must_use]
+    pub fn with_thresholds(mut self, thresholds: EvaluatorThresholds) -> Self {
+        self.thresholds = thresholds;
+        self
+    }
+
+    /// Evaluate one news event against current market state.
+    ///
+    /// Gates, in order:
+    /// 1. qualification (see [`EventFilter`])
+    /// 2. no add-on to an existing position
+    /// 3. don't chase a symbol that already moved past tolerance
+    /// 4. otherwise: buy
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        news: &NewsEvent,
+        quote: Option<&Quote>,
+        existing_position: Option<&Position>,
+    ) -> RuleDecision {
+        if let Some(code) = self.filter.reject_reason(news) {
+            let detail = match code {
+                ReasonCode::SentimentTooWeak => format!(
+                    "sentiment {} score {:.4} below {:.2}",
+                    news.sentiment, news.sentiment_score, self.thresholds.min_abs_sentiment
+                ),
+                ReasonCode::LowConfidence => {
+                    format!("confidence {:.2} below floor", news.confidence)
+                }
+                ReasonCode::CategoryNotTradable => {
+                    format!("category {} not tradable during POC", news.category)
+                }
+                _ => String::new(),
+            };
+            return RuleDecision::NoBuy {
+                reason: code.with_detail(detail),
+            };
+        }
+
+        if let Some(pos) = existing_position {
+            return RuleDecision::NoBuy {
+                reason: ReasonCode::PositionAlreadyOpen.with_detail(format!(
+                    "holding {} shares of {}; max 1 position per symbol in POC",
+                    pos.quantity, pos.symbol
+                )),
+            };
+        }
+
+        if let Some(q) = quote {
+            if let Some(move_pct) = q.ask_move_pct() {
+                if move_pct > self.thresholds.max_price_bump_pct {
+                    return RuleDecision::NoBuy {
+                        reason: ReasonCode::PriceSpike.with_detail(format!(
+                            "ask already {move_pct:.2}% above previous close; skipping to avoid chase"
+                        )),
+                    };
+                }
+            }
+        }
+
+        RuleDecision::Buy {
+            max_shares: self.thresholds.max_shares,
+            max_price_bump_pct: self.thresholds.max_price_bump_pct,
+            reason: ReasonCode::SignalOk.with_detail(format!(
+                "sentiment {} {:.4} on {} for {}",
+                news.sentiment, news.sentiment_score, news.category, news.symbol
+            )),
+        }
+    }
+}
+
+impl Default for Evaluator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feeds::market_data::InMemoryQuoteProvider;
+    use crate::feeds::news::NewsEventBuilder;
+    use crate::model::{NewsCategory, Position};
+    use chrono::Utc;
+
+    fn buyable_event() -> NewsEvent {
+        NewsEventBuilder::new(crate::model::Symbol::AAPL, "Apple beats on services revenue")
+            .category(NewsCategory::Earnings)
+            .sentiment(crate::model::Sentiment::Positive, 0.82)
+            .confidence(0.95)
+            .build()
+    }
+
+    fn held_position() -> Position {
+        Position {
+            symbol: crate::model::Symbol::AAPL,
+            side: crate::model::OrderSide::Buy,
+            quantity: 10,
+            avg_entry_price: 100.0,
+            entry_time: Utc::now(),
+            triggered_by: "test".into(),
+        }
+    }
+
+    #[test]
+    fn strong_signal_with_room_to_run_is_a_buy() {
+        let decision = Evaluator::new().evaluate(&buyable_event(), None, None);
+        assert!(decision.is_buy());
+        assert!(decision.reason().starts_with("SIGNAL_OK"));
+    }
+
+    #[test]
+    fn neutral_event_is_rejected_before_pricing() {
+        let flat = NewsEventBuilder::new(crate::model::Symbol::AAPL, "Apple trades flat")
+            .category(NewsCategory::Macro)
+            .sentiment(crate::model::Sentiment::Neutral, 0.0)
+            .confidence(0.9)
+            .build();
+        let decision = Evaluator::new().evaluate(&flat, None, None);
+        assert!(!decision.is_buy());
+        assert!(decision.reason().starts_with("SENTIMENT_TOO_WEAK"));
+    }
+
+    #[test]
+    fn existing_position_blocks_add_ons() {
+        let decision =
+            Evaluator::new().evaluate(&buyable_event(), None, Some(&held_position()));
+        assert!(!decision.is_buy());
+        assert!(decision.reason().starts_with("POSITION_ALREADY_OPEN"));
+    }
+
+    #[test]
+    fn a_spiked_symbol_is_not_chased() {
+        let mut quote = InMemoryQuoteProvider::mock_quote(crate::model::Symbol::AAPL, 200.0);
+        quote.previous_close = Some(100.0); // ask is already ~100% higher
+        let decision = Evaluator::new().evaluate(&buyable_event(), Some(&quote), None);
+        assert!(!decision.is_buy());
+        assert!(decision.reason().starts_with("PRICE_SPIKE"));
+    }
+
+    #[test]
+    fn a_quoted_but_not_spiked_symbol_is_a_buy() {
+        let quote = InMemoryQuoteProvider::mock_quote(crate::model::Symbol::AAPL, 200.0);
+        let decision = Evaluator::new().evaluate(&buyable_event(), Some(&quote), None);
+        assert!(decision.is_buy());
+    }
+}
