@@ -1,0 +1,62 @@
+# cargo-deny configuration (SS-4).
+#
+#   cargo install cargo-deny
+#   cargo deny check advisories bans licenses sources --all-features
+
+[graph]
+# Check every target with all features on, so a dev-dependency advisory blocks too.
+all-features = true
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Verified against `cargo metadata` on the committed Cargo.lock: every licence
+# expression in the tree resolves against this list. Constructs that need care:
+#   - "(MIT OR Apache-2.0) AND Unicode-3.0" needs both, and both are allowed
+#     (unicode-ident, unicode-normalization, unicode-properties).
+#   - "Apache-2.0 AND ISC" needs both (ring).
+#   - "Apache-2.0 OR BSL-1.0", "... OR LGPL-2.1-or-later", "Unlicense OR MIT"
+#     pass on their permissive branch, so those alternatives need no entry.
+#   - "MIT/Apache-2.0" is the slash form some crates use; it parses either way and
+#     both sides are allowed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+exceptions = [
+    # wasi / wasip2 / wit-bindgen ship "Apache-2.0 WITH LLVM-exception OR ...".
+    # The OR branch is permissive, but naming the exception keeps the check from
+    # depending on expression-evaluation order across cargo-deny versions.
+    "Apache-2.0 WITH LLVM-exception",
+]
+confidence = 0.8
+
+[licenses.private]
+# This crate is `publish = false`, so it carries no SPDX licence on purpose and
+# cargo-deny does not need one. Choosing a licence is a separate decision.
+ignore = true
+
+[bans]
+# "warn", not "deny": a 300-plus package tree carries transitive duplicates we do
+# not control (base64, hashbrown, windows-sys). Escalate to "deny" once the tree is
+# leaner and the remaining duplicates are a deliberate choice.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+# Nothing but crates.io. A random git dependency cannot enter the order path.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

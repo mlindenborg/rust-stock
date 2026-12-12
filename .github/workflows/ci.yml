@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A superseded run is never useful; cancel it and save the minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Every job runs paper mode. No live credential is ever provided to CI
+  # (spec §10: live trading disabled in CI and tests).
+  POC_TRADING_MODE: paper
+
+jobs:
+  fmt:
+    name: cargo fmt --check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: cargo clippy -D warnings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Fails by design on any lint or warning (spec §18).
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    name: cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Fails by design on any test failure.
+      - run: cargo test --all-features
+
+  live-disabled:
+    name: Live trading is unreachable without arming
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+
+      - name: Refuses to start in live mode with no arming variable
+        timeout-minutes: 3
+        env:
+          # Explicitly absent. If the arming gate ever regresses, the binary would
+          # fall through to the event loop and never exit — hence the timeout.
+          POC_ARM_LIVE: ""
+        run: |
+          set +e
+          output=$(timeout 60 ./target/debug/rust-news-trading-poc --mode live 2>&1)
+          status=$?
+          set -e
+          echo "$output"
+
+          if [ "$status" -eq 0 ]; then
+            echo "::error file=src/main.rs::started in live mode without POC_ARM_LIVE — the arming gate is broken"
+            exit 1
+          fi
+          echo "$output" | grep -q "POC_ARM_LIVE" || {
+            echo "::error file=src/main.rs::the refusal message does not name the arming variable, so an operator cannot act on it"
+            exit 1
+          }
+          echo "Refused to start as designed (exit $status)."
+
+      - name: No live credential is required to build or test
+        run: |
+          # Belt and braces: assert the arming variable really is unset here, so a
+          # green run cannot be green because someone added a secret.
+          if [ -n "${POC_ARM_LIVE:-}" ]; then
+            echo "::error::POC_ARM_LIVE is set in this environment; the test above proves nothing"
+            exit 1
+          fi
+          echo "POC_ARM_LIVE is empty, as required."
+
+  deny:
+    name: cargo-deny (advisories, bans, licences, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features

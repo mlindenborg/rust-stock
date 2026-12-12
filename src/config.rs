@@ -255,6 +255,29 @@ impl Default for AppConfig {
     }
 }
 
+/// Decides whether an arming variable value authorises live trading.
+///
+/// Pure on purpose: the environment read is a one-line wrapper so the rule can be
+/// tested without mutating process environment (which would race under `cargo test`'s
+/// parallel test threads).
+///
+/// Anything that is not an explicit affirmative counts as "not armed" — including a
+/// present-but-empty variable, which is what CI sets (SS-4).
+#[must_use]
+pub fn parse_arming_flag(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "yes"))
+}
+
+/// Whether this shell has armed live trading.
+///
+/// Paper is the default everywhere. Live mode is reachable only by setting
+/// `POC_ARM_LIVE` in the same shell that runs the binary, so a config edit alone
+/// cannot arm it (spec §10).
+#[must_use]
+pub fn live_arming_present() -> bool {
+    parse_arming_flag(std::env::var("POC_ARM_LIVE").ok().as_deref())
+}
+
 /// CLI overrides. These win over files and environment variables.
 #[derive(Debug, Parser)]
 #[command(name = "rust-news-trading-poc", version, about = "News-driven stock trading POC")]

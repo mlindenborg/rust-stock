@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+use rust_news_trading_poc::config::live_arming_present;
 use rust_news_trading_poc::{
     AppConfig, CliConfig, Engine, HttpPollFeed, HttpQuoteFeed, MarketDataFeed, MarketDataOptions,
     NewsFeed, NewsFeedOptions, VERSION,
@@ -27,7 +28,7 @@ async fn main() -> Result<()> {
     // Spec §10: live mode is never reachable by accident. The environment
     // variable must be set in the same shell that runs the binary, so a stray
     // config edit cannot arm the engine on its own.
-    if config.trading_mode.requires_arming() && !armed_from_environment() {
+    if config.trading_mode.requires_arming() && !live_arming_present() {
         bail!(
             "live trading requested but not armed. Set POC_ARM_LIVE=1 in the \
              same shell to acknowledge live risk, then re-run."
@@ -61,11 +62,4 @@ async fn main() -> Result<()> {
 
     engine.run(news_feed, quote_feed).await?;
     Ok(())
-}
-
-/// Whether the operator has explicitly armed live trading in this shell.
-fn armed_from_environment() -> bool {
-    std::env::var("POC_ARM_LIVE")
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        .unwrap_or(false)
 }
