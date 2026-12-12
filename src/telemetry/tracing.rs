@@ -20,7 +20,10 @@ pub fn init_tracing() -> bool {
 
     let installed = if json {
         tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt().json().with_env_filter(filter).finish(),
+            tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .finish(),
         )
         .is_ok()
     } else {

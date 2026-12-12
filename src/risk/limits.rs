@@ -31,14 +31,20 @@ impl RiskLimits {
         }
     }
 
-    /// Largest permitted limit price for a buy: `ask * (1 + bump%)`.
+    /// Limit price that allows exactly the configured slippage, rounded to cents.
+    ///
+    /// The rounding is not cosmetic: `100.0 * 1.005` evaluates to
+    /// `100.49999999999999` in binary floating point, and sending that to a
+    /// venue — or comparing it in a test — is a one-cent discrepancy that is
+    /// invisible until it isn't.
     #[must_use]
     pub fn limit_price_for(&self, side: OrderSide, ask: f64) -> f64 {
         let bump = self.max_price_bump_pct / 100.0;
-        match side {
+        let raw = match side {
             OrderSide::Buy => ask * (1.0 + bump),
             OrderSide::Sell => ask * (1.0 - bump),
-        }
+        };
+        (raw * 100.0).round() / 100.0
     }
 
     /// Reject an order that is too large, too rich, or would breach the
@@ -59,7 +65,10 @@ impl RiskLimits {
         }
         let notional = order.notional(reference_price);
         if notional > self.max_capital_per_trade {
-            return Err(RiskViolation::CapitalExceeded { notional, allowed: self.max_capital_per_trade });
+            return Err(RiskViolation::CapitalExceeded {
+                notional,
+                allowed: self.max_capital_per_trade,
+            });
         }
         Ok(())
     }
@@ -133,7 +142,10 @@ mod tests {
         let l = limits();
         assert_eq!(
             l.validate_order(&order(101), 100.0),
-            Err(RiskViolation::SharesExceeded { requested: 101, allowed: 100 })
+            Err(RiskViolation::SharesExceeded {
+                requested: 101,
+                allowed: 100
+            })
         );
         assert_eq!(
             l.validate_order(&order(0), 100.0),

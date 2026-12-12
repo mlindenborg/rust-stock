@@ -69,6 +69,9 @@ pub struct Engine {
     quote_cache: HashMap<Symbol, Quote>,
     latency: LatencyTracker,
     audit: Arc<InMemoryAuditWriter>,
+    /// Count of audit writes that failed. Tracked, not fatal: a broken audit
+    /// trail must never take the trading loop down with it.
+    audit_failures: u64,
     broker: PaperBroker,
 }
 
@@ -109,6 +112,7 @@ impl Engine {
             quote_cache: HashMap::new(),
             latency: LatencyTracker::default(),
             audit: Arc::new(InMemoryAuditWriter::new()),
+            audit_failures: 0,
             broker: PaperBroker::new("paper"),
         }
     }
@@ -149,6 +153,15 @@ impl Engine {
         self.breaker.is_open()
     }
 
+    /// Audit writes that have failed since startup.
+    ///
+    /// Non-zero means the audit trail has gaps. It is deliberately not an error
+    /// path: trading continues, but an operator must be able to see it.
+    #[must_use]
+    pub fn audit_failures(&self) -> u64 {
+        self.audit_failures
+    }
+
     /// Run the main event loop until the news channel closes.
     ///
     /// # Errors
@@ -186,7 +199,12 @@ impl Engine {
             self.drain_quote_cache(&mut cache_rx);
             let received_at = Mono::now();
 
-            self.audit.record(AuditRecord::Event(event.clone()));
+            // Audit failures must never break the trading loop: the order path is worth more
+            // than the record, so the error is counted rather than propagated.
+            if let Err(err) = self.audit.record(AuditRecord::Event(event.clone())) {
+                self.audit_failures += 1;
+                tracing::error!(error = %err, "audit write failed for news event");
+            }
 
             let existing_position = self.positions.get(event.symbol).cloned();
             self.consider_exits(&event, existing_position.as_ref());
@@ -199,15 +217,15 @@ impl Engine {
             }
 
             let evaluated_at = Mono::now();
-            let decision = self
-                .evaluator
-                .evaluate(&event, quote.as_ref(), existing_position.as_ref());
+            let decision =
+                self.evaluator
+                    .evaluate(&event, quote.as_ref(), existing_position.as_ref());
             self.record_decision(&event, &decision);
 
             let submitted_at = Mono::now();
             match &decision {
                 RuleDecision::Buy { max_shares, .. } => {
-                    self.submit_buy(&event, quote.as_ref(), *max_shares);
+                    self.submit_buy(&event, quote.as_ref(), *max_shares).await;
                 }
                 RuleDecision::NoBuy { .. } => {
                     tracing::debug!(
@@ -278,21 +296,30 @@ impl Engine {
         }
     }
 
-    fn record_decision(&self, event: &NewsEvent, decision: &RuleDecision) {
+    fn record_decision(&mut self, event: &NewsEvent, decision: &RuleDecision) {
         let reason = decision.reason();
         // The stable code is everything before the first ": "; the detail is the
         // whole audit string (see strategy::reason_codes).
         let reason_code = reason.split(':').next().unwrap_or(reason).trim();
-        self.audit.record(AuditRecord::Decision {
+        // Audit failures must never break the trading loop (see the note in `run`).
+        if let Err(err) = self.audit.record(AuditRecord::Decision {
             event_id: event.id,
             symbol: event.symbol,
             reason_code: reason_code.to_string(),
             detail: reason.to_string(),
-        });
+        }) {
+            self.audit_failures += 1;
+            tracing::error!(error = %err, "audit write failed for decision");
+        }
     }
 
     /// Size, risk-check and submit a buy for the event.
-    fn submit_buy(&mut self, event: &NewsEvent, quote: Option<&Quote>, requested_shares: u32) -> bool {
+    async fn submit_buy(
+        &mut self,
+        event: &NewsEvent,
+        quote: Option<&Quote>,
+        requested_shares: u32,
+    ) -> bool {
         if self.breaker.is_open() {
             tracing::warn!(
                 symbol = %event.symbol,
@@ -333,7 +360,7 @@ impl Engine {
         }
 
         let mut manager = OrderManager::new(self.broker.clone());
-        match manager.submit(order.clone()) {
+        match manager.submit(order.clone()).await {
             Ok(ack) if ack.accepted => {
                 self.breaker.record(true);
                 let fill = self.broker.fill_price(&order, reference_price);
@@ -354,7 +381,10 @@ impl Engine {
                 if position.is_some() {
                     tracing::warn!(symbol = %event.symbol, "replaced an existing position");
                 }
-                self.audit.record(AuditRecord::Order(order));
+                if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
+                    self.audit_failures += 1;
+                    tracing::error!(error = %err, "audit write failed for order");
+                }
                 true
             }
             Ok(ack) => {
@@ -383,7 +413,7 @@ mod tests {
         let (upstream_tx, upstream_rx) = mpsc::channel::<Quote>(4);
         let (forward_tx, mut forward_rx) = mpsc::channel::<Quote>(4);
 
-        let task = tokio::spawn(Self::quote_cache_task(upstream_rx, forward_tx));
+        let task = tokio::spawn(Engine::quote_cache_task(upstream_rx, forward_tx));
 
         upstream_tx
             .send(InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 200.0))

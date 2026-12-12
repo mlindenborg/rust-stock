@@ -132,7 +132,10 @@ mod tests {
     #[test]
     fn categories_and_sentiment_render_stably_for_audit_logs() {
         assert_eq!(Sentiment::Negative.to_string(), "NEGATIVE");
-        assert_eq!(NewsCategory::MergerAcquisition.to_string(), "MERGER_ACQUISITION");
+        assert_eq!(
+            NewsCategory::MergerAcquisition.to_string(),
+            "MERGER_ACQUISITION"
+        );
         assert_eq!(Sentiment::Negative.sign(), -1.0);
     }
 }

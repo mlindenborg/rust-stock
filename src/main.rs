@@ -16,7 +16,9 @@ use rust_news_trading_poc::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    rust_news_trading_poc::telemetry::tracing::init_tracing();
+    // Ignoring the result is correct here: a second subscriber is expected when
+    // tests or a wrapper have already installed one, and that is not an error.
+    let _ = rust_news_trading_poc::telemetry::tracing::init_tracing();
 
     let cli = CliConfig::parse();
     tracing::info!(version = VERSION, "rust-news-trading-poc starting");

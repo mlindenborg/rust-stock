@@ -13,8 +13,10 @@ use crate::model::{KNOWN_SYMBOLS, Symbol};
 static SYMBOL_REGISTRY: LazyLock<HashMap<String, Symbol>> = LazyLock::new(|| {
     let mut map = HashMap::with_capacity(KNOWN_SYMBOLS.len() * 4);
     for &sym in &Symbol::ALL {
-        let ticker = sym.as_str();
-        map.insert(ticker.to_ascii_lowercase(), sym);
+        // Every key is stored lowercase, because every lookup lowercases its
+        // input. Mixing the two is how "GOOGL.O" silently fails to resolve.
+        let ticker = sym.as_str().to_ascii_lowercase();
+        map.insert(ticker.clone(), sym);
         // Alias forms that show up in headlines and provider payloads.
         for suffix in [".o", ".n", ".us"] {
             map.insert(format!("{ticker}{suffix}"), sym);
@@ -37,15 +39,17 @@ pub fn resolve_symbols_in_text(text: &str) -> Vec<Symbol> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == '.' || c == '"') {
+    for token in text.split(|c: char| {
+        c.is_whitespace() || c == ',' || c == '.' || c == '"' || c == '(' || c == ')' || c == ':'
+    }) {
         let normalized = token.trim().to_ascii_uppercase();
         if !(2..=8).contains(&normalized.len()) {
             continue; // obviously not a ticker
         }
-        if let Some(sym) = resolve_symbol(&normalized) {
-            if seen.insert(sym) {
-                out.push(sym);
-            }
+        if let Some(sym) = resolve_symbol(&normalized)
+            && seen.insert(sym)
+        {
+            out.push(sym);
         }
     }
     out

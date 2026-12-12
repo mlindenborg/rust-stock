@@ -177,17 +177,22 @@ mod tests {
 
     #[test]
     fn percentiles_are_reported_only_once_events_complete() {
-        let mut tracker = LatencyTracker::new(16);
+        // Capacity must exceed the sample count, or the ring silently drops the
+        // older events and the percentiles describe the tail of the *recent* set.
+        let mut tracker = LatencyTracker::new(1_000);
         assert_eq!(tracker.percentile_us(95.0), None);
 
-        for i in 1..=100 {
-            tracker.record(snapshot(Uuid::from_u128(i), i));
+        // Each snapshot has four equal segments, so an event with `us` per
+        // segment totals `4 * us`. Sorted samples are therefore 4k for k in 1..=100.
+        for i in 1..=100u64 {
+            tracker.record(snapshot(Uuid::from_u128(u128::from(i)), i));
         }
         assert_eq!(tracker.len(), 100);
-        assert_eq!(tracker.percentile_us(50.0), Some(50));
-        assert_eq!(tracker.percentile_us(95.0), Some(95));
-        assert_eq!(tracker.percentile_us(99.0), Some(99));
-        assert_eq!(tracker.percentile_us(100.0), Some(100));
+        // Nearest-rank: index = ceil(p/100 * n) - 1, so p50 -> index 49 -> 4*50.
+        assert_eq!(tracker.percentile_us(50.0), Some(200));
+        assert_eq!(tracker.percentile_us(95.0), Some(380));
+        assert_eq!(tracker.percentile_us(99.0), Some(396));
+        assert_eq!(tracker.percentile_us(100.0), Some(400));
     }
 
     #[test]
@@ -212,9 +217,21 @@ mod tests {
 
     #[test]
     fn the_p95_target_is_compared_in_the_same_units() {
+        // The target is in *milliseconds* and the samples in microseconds.
+        // A 400us-per-segment event totals 1600us, i.e. 1.6ms.
         let mut tracker = LatencyTracker::new(8);
-        tracker.record(snapshot(Uuid::nil(), 400)); // 1.6ms end to end
-        assert!(tracker.breaches_p95_target_ms(1_000.0));
-        assert!(!tracker.breaches_p95_target_ms(10_000.0));
+        tracker.record(snapshot(Uuid::nil(), 400));
+        assert_eq!(tracker.p95_us(), Some(1_600));
+
+        assert!(
+            tracker.breaches_p95_target_ms(1.0),
+            "1.6ms breaches a 1ms target"
+        );
+        assert!(
+            !tracker.breaches_p95_target_ms(10.0),
+            "1.6ms fits a 10ms target"
+        );
+        // Boundary: a target equal to the measurement is not a *breach*.
+        assert!(!tracker.breaches_p95_target_ms(1.6));
     }
 }

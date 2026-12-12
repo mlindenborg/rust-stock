@@ -3,6 +3,12 @@
 # These are hard caps enforced by src/risk. They are intentionally small for the
 # POC: one position, a few hundred USD, five-minute max holding time.
 
+# These values are read as the `[risk]` section of AppConfig, so they MUST sit
+# under this header. Written flat, `cargo`/`config` merges them into the top level
+# and AppConfig::load fails with "missing field `risk`" — which the live-disabled
+# CI job catches, because it builds and runs the binary end to end.
+
+[risk]
 max_holding_secs = 300            # spec: 5-minute max holding target
 max_positions = 1                 # POC allows a single concurrent position
 max_capital_per_trade = 10000.0   # paper-simulation notional cap

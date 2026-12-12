@@ -5,9 +5,9 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use rust_news_trading_poc::execution::{Broker, PaperBroker};
+use rust_news_trading_poc::feeds::market_data::InMemoryQuoteProvider;
 use rust_news_trading_poc::positions::PositionTracker;
 use rust_news_trading_poc::{Order, OrderSide, OrderType, Position, Quote, Symbol};
-use rust_news_trading_poc::feeds::market_data::InMemoryQuoteProvider;
 
 /// Buy a symbol through the paper broker and record the resulting position.
 async fn buy(order: Order) -> (bool, PaperBroker) {
@@ -37,7 +37,10 @@ async fn a_well_formed_order_is_accepted_and_priced() {
 
     // 5bp of slippage on a 195.50 limit is ~0.098.
     let fill = broker.fill_price(&order, 195.50);
-    assert!((fill - 195.59775).abs() < 1e-6, "unexpected fill price {fill}");
+    assert!(
+        (fill - 195.59775).abs() < 1e-6,
+        "unexpected fill price {fill}"
+    );
 }
 
 #[tokio::test]

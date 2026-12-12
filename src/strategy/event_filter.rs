@@ -111,10 +111,12 @@ mod tests {
             "baseline must pass"
         );
         assert_eq!(
-            filter.reject_reason(&NewsEventBuilder::new(Symbol::AAPL, "h")
-                .sentiment(Sentiment::Neutral, 0.0)
-                .confidence(0.99)
-                .build()),
+            filter.reject_reason(
+                &NewsEventBuilder::new(Symbol::AAPL, "h")
+                    .sentiment(Sentiment::Neutral, 0.0)
+                    .confidence(0.99)
+                    .build()
+            ),
             Some(ReasonCode::SentimentTooWeak)
         );
         assert_eq!(

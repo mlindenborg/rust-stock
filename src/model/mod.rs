@@ -18,4 +18,4 @@ pub use event::{NewsCategory, NewsEvent, Sentiment};
 pub use order::{Order, OrderAck, OrderSide, OrderStatus, OrderType};
 pub use position::Position;
 pub use quote::{Quote, Trade};
-pub use symbol::{Symbol, UnknownSymbol, KNOWN_SYMBOLS};
+pub use symbol::{KNOWN_SYMBOLS, Symbol, UnknownSymbol};

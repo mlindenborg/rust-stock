@@ -99,16 +99,14 @@ impl Evaluator {
             };
         }
 
-        if let Some(q) = quote {
-            if let Some(move_pct) = q.ask_move_pct() {
-                if move_pct > self.thresholds.max_price_bump_pct {
-                    return RuleDecision::NoBuy {
-                        reason: ReasonCode::PriceSpike.with_detail(format!(
-                            "ask already {move_pct:.2}% above previous close; skipping to avoid chase"
-                        )),
-                    };
-                }
-            }
+        if let Some(move_pct) = quote.and_then(Quote::ask_move_pct)
+            && move_pct > self.thresholds.max_price_bump_pct
+        {
+            return RuleDecision::NoBuy {
+                reason: ReasonCode::PriceSpike.with_detail(format!(
+                    "ask already {move_pct:.2}% above previous close; skipping to avoid chase"
+                )),
+            };
         }
 
         RuleDecision::Buy {
@@ -137,11 +135,14 @@ mod tests {
     use chrono::Utc;
 
     fn buyable_event() -> NewsEvent {
-        NewsEventBuilder::new(crate::model::Symbol::AAPL, "Apple beats on services revenue")
-            .category(NewsCategory::Earnings)
-            .sentiment(crate::model::Sentiment::Positive, 0.82)
-            .confidence(0.95)
-            .build()
+        NewsEventBuilder::new(
+            crate::model::Symbol::AAPL,
+            "Apple beats on services revenue",
+        )
+        .category(NewsCategory::Earnings)
+        .sentiment(crate::model::Sentiment::Positive, 0.82)
+        .confidence(0.95)
+        .build()
     }
 
     fn held_position() -> Position {
@@ -176,8 +177,7 @@ mod tests {
 
     #[test]
     fn existing_position_blocks_add_ons() {
-        let decision =
-            Evaluator::new().evaluate(&buyable_event(), None, Some(&held_position()));
+        let decision = Evaluator::new().evaluate(&buyable_event(), None, Some(&held_position()));
         assert!(!decision.is_buy());
         assert!(decision.reason().starts_with("POSITION_ALREADY_OPEN"));
     }

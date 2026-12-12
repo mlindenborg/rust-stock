@@ -26,10 +26,7 @@ impl Mono {
     /// wall clock would do.
     #[must_use]
     pub fn millis_since(&self, earlier: Mono) -> f64 {
-        self.0
-            .saturating_duration_since(earlier.0)
-            .as_secs_f64()
-            * 1_000.0
+        self.0.saturating_duration_since(earlier.0).as_secs_f64() * 1_000.0
     }
 
     /// Elapsed microseconds since `earlier`, as [`u64`] for the audit table.

@@ -45,11 +45,15 @@ pub mod risk;
 pub mod strategy;
 pub mod telemetry;
 
-pub use config::{AppConfig, CliConfig};
+pub use config::{AppConfig, CliConfig, TradingMode};
 pub use engine::Engine;
+pub use execution::{Broker, PaperBroker};
 pub use feeds::market_data::{HttpQuoteFeed, MarketDataFeed, MarketDataOptions};
 pub use feeds::news::{HttpPollFeed, NewsFeed, NewsFeedOptions, WsFeed};
-pub use model::{NewsEvent, Order, Position, Quote, RuleDecision, Symbol};
+pub use model::{
+    KNOWN_SYMBOLS, NewsCategory, NewsEvent, Order, OrderSide, OrderStatus, OrderType, Position,
+    Quote, RuleDecision, Sentiment, Symbol,
+};
 pub use strategy::Evaluator;
 
 /// Crate version, for startup logs and `--version`.

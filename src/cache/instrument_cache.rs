@@ -53,7 +53,9 @@ impl InstrumentCache {
                     );
                     loaded += 1;
                 }
-                Err(err) => tracing::warn!(symbol = %cfg.symbol, %err, "skipping unknown instrument"),
+                Err(err) => {
+                    tracing::warn!(symbol = %cfg.symbol, %err, "skipping unknown instrument")
+                }
             }
         }
         loaded

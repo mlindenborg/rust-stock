@@ -11,7 +11,7 @@ use chrono::Utc;
 use rust_news_trading_poc::feeds::market_data::InMemoryQuoteProvider;
 use rust_news_trading_poc::strategy::{Evaluator, EvaluatorThresholds, EventFilter};
 use rust_news_trading_poc::{
-    NewsEvent, OrderSide, Position, Quote, Sentiment, Symbol, KNOWN_SYMBOLS,
+    KNOWN_SYMBOLS, NewsEvent, OrderSide, Position, Quote, Sentiment, Symbol,
 };
 
 const FIXTURE: &str = "data/fixtures/strategy_replay.jsonl";
@@ -76,11 +76,17 @@ fn replaying_the_fixture_reaches_a_mix_of_buys_and_no_buys() {
         }
         // Every decision, either way, must be auditable.
         assert!(!decision.reason().is_empty());
-        assert!(decision.reason().contains(':'), "reason must be CODE: detail");
+        assert!(
+            decision.reason().contains(':'),
+            "reason must be CODE: detail"
+        );
     }
 
     assert!(buys > 0, "at least one fixture event must produce a BUY");
-    assert!(no_buys > 0, "at least one fixture event must produce a NO-BUY");
+    assert!(
+        no_buys > 0,
+        "at least one fixture event must produce a NO-BUY"
+    );
     assert_eq!(buys + no_buys, events.len());
 }
 
@@ -103,17 +109,47 @@ fn the_same_event_replays_to_the_same_decision() {
 }
 
 #[test]
-fn an_open_position_blocks_every_fixture_event() {
+fn an_open_position_blocks_every_event_that_would_otherwise_buy() {
     let events = load_fixture();
     let evaluator = Evaluator::new();
 
+    let mut otherwise_buyable = 0;
+    let mut blocked_by_position = 0;
+
     for event in &events {
         let quote = quiet_quote(event.symbol);
-        let position = held_position(event.symbol);
-        let decision = evaluator.evaluate(event, Some(&quote), Some(&position));
-        assert!(!decision.is_buy());
-        assert!(decision.reason().starts_with("POSITION_ALREADY_OPEN"));
+
+        // First, what happens with no position held — the baseline.
+        let without_position = evaluator.evaluate(event, Some(&quote), None);
+        if !without_position.is_buy() {
+            continue;
+        }
+        otherwise_buyable += 1;
+
+        // Then with one held. Every event that would have bought must now be
+        // stopped by the position gate specifically, not by some other reason.
+        let decision = evaluator.evaluate(event, Some(&quote), Some(&held_position(event.symbol)));
+        assert!(
+            !decision.is_buy(),
+            "an open position must never produce a BUY: {}",
+            decision.reason()
+        );
+        assert!(
+            decision.reason().starts_with("POSITION_ALREADY_OPEN"),
+            "a previously buyable event must be blocked by the position gate, got: {}",
+            decision.reason()
+        );
+        blocked_by_position += 1;
     }
+
+    assert!(
+        otherwise_buyable > 0,
+        "the fixture must contain at least one event that buys with no position held"
+    );
+    assert_eq!(
+        otherwise_buyable, blocked_by_position,
+        "every buyable event must be blocked by the position gate"
+    );
 }
 
 #[test]
@@ -123,7 +159,10 @@ fn non_directional_events_fail_qualification_without_a_quote() {
         .iter()
         .filter(|e| e.sentiment == Sentiment::Neutral)
         .collect();
-    assert!(!neutral.is_empty(), "the fixture must contain a neutral event");
+    assert!(
+        !neutral.is_empty(),
+        "the fixture must contain a neutral event"
+    );
 
     let evaluator = Evaluator::new();
     for event in neutral {

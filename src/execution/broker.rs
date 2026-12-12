@@ -127,7 +127,10 @@ impl Broker for PaperBroker {
         let message = if accepted {
             format!("paper fill for {} on {}", order.symbol, self.name)
         } else {
-            format!("paper reject for {} on {}: zero quantity", order.symbol, self.name)
+            format!(
+                "paper reject for {} on {}: zero quantity",
+                order.symbol, self.name
+            )
         };
         Ok(OrderAck {
             order_id: order.id,

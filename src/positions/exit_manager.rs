@@ -70,23 +70,25 @@ impl ExitManager {
 
     /// Evaluate the exit, returning the first rule that fires.
     #[must_use]
-    pub fn should_exit(&self, position: &Position, quote: Option<&Quote>, now: &DateTime<Utc>) -> Option<ExitReason> {
+    pub fn should_exit(
+        &self,
+        position: &Position,
+        quote: Option<&Quote>,
+        now: &DateTime<Utc>,
+    ) -> Option<ExitReason> {
         if position.is_over_holding_target(now, self.max_holding_secs) {
             return Some(ExitReason::MaxHoldingTime);
         }
 
         let quote = quote?;
-        let move_pct = ((quote.bid_price - position.avg_entry_price) / position.avg_entry_price) * 100.0;
+        let move_pct =
+            ((quote.bid_price - position.avg_entry_price) / position.avg_entry_price) * 100.0;
 
-        if let Some(stop) = self.stop_loss_pct {
-            if move_pct <= -stop {
-                return Some(ExitReason::StopLoss);
-            }
+        if self.stop_loss_pct.is_some_and(|stop| move_pct <= -stop) {
+            return Some(ExitReason::StopLoss);
         }
-        if let Some(take) = self.take_profit_pct {
-            if move_pct >= take {
-                return Some(ExitReason::TakeProfit);
-            }
+        if self.take_profit_pct.is_some_and(|take| move_pct >= take) {
+            return Some(ExitReason::TakeProfit);
         }
         None
     }
@@ -119,7 +121,10 @@ mod tests {
     #[test]
     fn holding_time_is_the_only_default_rule() {
         let manager = ExitManager::default();
-        assert_eq!(manager.should_exit(&position(100.0, 60), None, &Utc::now()), None);
+        assert_eq!(
+            manager.should_exit(&position(100.0, 60), None, &Utc::now()),
+            None
+        );
         assert_eq!(
             manager.should_exit(&position(100.0, 400), None, &Utc::now()),
             Some(ExitReason::MaxHoldingTime)
@@ -128,9 +133,14 @@ mod tests {
 
     #[test]
     fn price_stops_fire_in_both_directions() {
-        let manager = ExitManager::holding_time_only(300).with_stop_loss_pct(2.0).with_take_profit_pct(5.0);
+        let manager = ExitManager::holding_time_only(300)
+            .with_stop_loss_pct(2.0)
+            .with_take_profit_pct(5.0);
         // A quote has to be present for a price rule to fire.
-        assert_eq!(manager.should_exit(&position(100.0, 10), None, &Utc::now()), None);
+        assert_eq!(
+            manager.should_exit(&position(100.0, 10), None, &Utc::now()),
+            None
+        );
 
         // 10% below entry -> stop loss
         let down = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 90.0);
@@ -148,7 +158,10 @@ mod tests {
 
         // 1% move is inside both bands
         let flat = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 101.0);
-        assert_eq!(manager.should_exit(&position(100.0, 10), Some(&flat), &Utc::now()), None);
+        assert_eq!(
+            manager.should_exit(&position(100.0, 10), Some(&flat), &Utc::now()),
+            None
+        );
     }
 
     #[test]

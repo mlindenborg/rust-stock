@@ -4,11 +4,11 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use rust_news_trading_poc::feeds::market_data::InMemoryQuoteProvider;
+use rust_news_trading_poc::positions::ExitManager;
 use rust_news_trading_poc::risk::{
     CircuitBreaker, PreTradePolicy, PreTradeRejection, RiskLimits, RiskViolation,
 };
 use rust_news_trading_poc::{Order, OrderSide, OrderType, Position, Quote, Symbol};
-use rust_news_trading_poc::positions::ExitManager;
 
 fn order(quantity: u32) -> Order {
     Order {
@@ -35,7 +35,10 @@ fn hard_limits_are_enforced_from_configuration() {
     assert_eq!(limits.validate_order(&order(50), 100.0), Ok(()));
     assert_eq!(
         limits.validate_order(&order(101), 100.0),
-        Err(RiskViolation::SharesExceeded { requested: 101, allowed: 100 })
+        Err(RiskViolation::SharesExceeded {
+            requested: 101,
+            allowed: 100
+        })
     );
     assert_eq!(
         limits.validate_order(&order(0), 100.0),
@@ -59,7 +62,8 @@ fn the_slippage_cap_is_applied_in_both_directions() {
 
 #[test]
 fn pre_trade_checks_block_wide_and_stale_quotes() {
-    let policy = PreTradePolicy::from_config(&rust_news_trading_poc::config::PreTradeConfig::default());
+    let policy =
+        PreTradePolicy::from_config(&rust_news_trading_poc::config::PreTradeConfig::default());
 
     let good = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 200.0);
     assert_eq!(policy.check(&good, &Utc::now()), Ok(()));
@@ -97,7 +101,10 @@ fn the_circuit_breaker_trips_and_recovers() {
     breaker.record(false);
     assert!(!breaker.is_open(), "a couple of failures must not trip it");
     breaker.record(false);
-    assert!(breaker.is_open(), "the third consecutive failure must trip it");
+    assert!(
+        breaker.is_open(),
+        "the third consecutive failure must trip it"
+    );
     assert_eq!(breaker.consecutive_failures(), 3);
 
     breaker.record(true);

@@ -5,7 +5,6 @@
 //! the order is skipped rather than filled into an unknown market.
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
 use crate::config::PreTradeConfig;
 use crate::model::{Quote, Symbol};
@@ -33,11 +32,7 @@ impl PreTradePolicy {
     /// # Errors
     ///
     /// Returns the specific rejection when the quote is too wide or too old.
-    pub fn check(
-        &self,
-        quote: &Quote,
-        now: &DateTime<Utc>,
-    ) -> Result<(), PreTradeRejection> {
+    pub fn check(&self, quote: &Quote, now: &DateTime<Utc>) -> Result<(), PreTradeRejection> {
         let spread_pct = quote.spread_pct();
         if spread_pct > self.max_spread_pct {
             return Err(PreTradeRejection::SpreadTooWide {
@@ -45,7 +40,7 @@ impl PreTradePolicy {
                 spread_pct,
             });
         }
-        let age_ms = (now - quote.timestamp).num_milliseconds();
+        let age_ms = (*now - quote.timestamp).num_milliseconds();
         if age_ms > self.max_quote_age_ms {
             return Err(PreTradeRejection::QuoteStale {
                 symbol: quote.symbol,

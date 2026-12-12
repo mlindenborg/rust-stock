@@ -41,8 +41,10 @@ impl Symbol {
         Self::META,
     ];
 
+    /// The ticker text. `'static` because the field is `&'static str` — callers
+    /// on the hot path can hold the result across a borrow of the `Symbol`.
     #[inline]
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         self.0
     }
 
@@ -115,10 +117,7 @@ mod tests {
     fn round_trips_through_json() {
         let json = serde_json::to_string(&Symbol::NVDA).unwrap();
         assert_eq!(json, "\"NVDA\"");
-        assert_eq!(
-            serde_json::from_str::<Symbol>(&json).unwrap(),
-            Symbol::NVDA
-        );
+        assert_eq!(serde_json::from_str::<Symbol>(&json).unwrap(), Symbol::NVDA);
         assert!(serde_json::from_str::<Symbol>("\"NOPE\"").is_err());
     }
 }

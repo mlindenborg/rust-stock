@@ -39,10 +39,8 @@ impl ReconnectPolicy {
     /// attempt budget is exhausted.
     #[must_use]
     pub fn delay_for(&self, attempt: u32) -> Option<Duration> {
-        if let Some(max) = self.max_attempts {
-            if attempt > max {
-                return None;
-            }
+        if self.max_attempts.is_some_and(|max| attempt > max) {
+            return None;
         }
         let shift = attempt.saturating_sub(1).min(16);
         let factor = 1u32 << shift;

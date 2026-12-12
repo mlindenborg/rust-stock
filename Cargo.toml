@@ -53,6 +53,24 @@ wiremock = "0.6"
 name = "rust-news-trading-poc"
 path = "src/main.rs"
 
+# SS-6 asks for the spec §4 core dependency set to be declared up front.
+# Three of those (`sqlx`, `time`, `tokio-tungstenite`) have no caller yet — they
+# are wired in by the persistence, telemetry and broker-adapter stories. That is
+# a deliberate, per-story dependency decision, not dead weight, so
+# `unused_crate_dependencies` is allowed for the crate rather than each import.
+#
+# When each dependency gets its first caller, remove the feature entry below.
+[lints.rust]
+unused_crate_dependencies = "allow"
+
+# `cargo::unused_dependencies` is a *cargo* lint, not a rustc one, so it needs its
+# own table. SS-6 asks for the spec §4 core set to be declared up front; three of
+# them (`sqlx`, `time`, `tokio-tungstenite`) are waiting on the persistence,
+# telemetry and broker-adapter stories. That is a deliberate per-story decision,
+# not dead weight.
+[lints.cargo]
+unused_dependencies = "allow"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

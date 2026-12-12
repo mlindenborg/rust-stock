@@ -67,7 +67,10 @@ mod tests {
 
     #[test]
     fn codes_are_stable_and_prefixed() {
-        assert_eq!(ReasonCode::PositionAlreadyOpen.as_str(), "POSITION_ALREADY_OPEN");
+        assert_eq!(
+            ReasonCode::PositionAlreadyOpen.as_str(),
+            "POSITION_ALREADY_OPEN"
+        );
         assert_eq!(
             ReasonCode::PriceSpike.with_detail("ask 3.1% above close"),
             "PRICE_SPIKE: ask 3.1% above close"

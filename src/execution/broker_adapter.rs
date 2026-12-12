@@ -59,7 +59,8 @@ impl BrokerAdapter for PassthroughAdapter {
     }
 
     fn to_request(&self, order: &Order) -> Result<Value, BrokerError> {
-        serde_json::to_value(order).map_err(|err| BrokerError::Rejected(format!("cannot encode order: {err}")))
+        serde_json::to_value(order)
+            .map_err(|err| BrokerError::Rejected(format!("cannot encode order: {err}")))
     }
 
     fn to_status(&self, _response: &Value) -> OrderStatus {
@@ -89,7 +90,9 @@ mod tests {
 
     #[test]
     fn passthrough_encoding_preserves_the_domain_fields() {
-        let body = PassthroughAdapter.to_request(&order()).expect("must encode");
+        let body = PassthroughAdapter
+            .to_request(&order())
+            .expect("must encode");
         assert_eq!(body["symbol"], json!("AAPL"));
         assert_eq!(body["side"], json!("Buy"));
         assert_eq!(body["quantity"], json!(10));
@@ -99,6 +102,9 @@ mod tests {
     #[test]
     fn unknown_venue_responses_do_not_report_fills() {
         let adapter = PassthroughAdapter;
-        assert_eq!(adapter.to_status(&json!({"status": "???"})), OrderStatus::Acknowledged);
+        assert_eq!(
+            adapter.to_status(&json!({"status": "???"})),
+            OrderStatus::Acknowledged
+        );
     }
 }

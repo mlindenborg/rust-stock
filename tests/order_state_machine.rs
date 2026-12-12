@@ -3,7 +3,7 @@
 use chrono::Utc;
 use uuid::Uuid;
 
-use rust_news_trading_poc::execution::{IdempotencyLog, OrderManager, PaperBroker};
+use rust_news_trading_poc::execution::{Broker, IdempotencyLog, OrderManager, PaperBroker};
 use rust_news_trading_poc::model::OrderStatus;
 use rust_news_trading_poc::positions::OrderLifecycle;
 use rust_news_trading_poc::{Order, OrderSide, OrderType, Symbol};
@@ -17,15 +17,23 @@ fn every_order_status_has_the_expected_transitions() {
     assert!(from_pending.contains(&Acknowledged));
     assert!(from_pending.contains(&Rejected));
 
-    let from_acked = OrderLifecycle::next(Acknowledged).expect("Acknowledged must have transitions");
+    let from_acked =
+        OrderLifecycle::next(Acknowledged).expect("Acknowledged must have transitions");
     assert!(from_acked.contains(&PartiallyFilled));
     assert!(from_acked.contains(&Filled));
     assert!(from_acked.contains(&Cancelled));
     assert!(from_acked.contains(&Rejected));
-    assert!(!from_acked.contains(&PendingNew), "statuses never move backwards");
+    assert!(
+        !from_acked.contains(&PendingNew),
+        "statuses never move backwards"
+    );
 
     for terminal in [Filled, Cancelled, Rejected] {
-        assert_eq!(OrderLifecycle::next(terminal), None, "{terminal} must be terminal");
+        assert_eq!(
+            OrderLifecycle::next(terminal),
+            None,
+            "{terminal} must be terminal"
+        );
         assert!(!OrderLifecycle::can_transition(terminal, PendingNew));
     }
 }
@@ -39,7 +47,10 @@ fn statuses_never_move_backwards() {
     assert!(!OrderLifecycle::can_transition(Filled, PartiallyFilled));
 
     // A self-transition is only legal while the order is still open.
-    assert!(OrderLifecycle::can_transition(PartiallyFilled, PartiallyFilled));
+    assert!(OrderLifecycle::can_transition(
+        PartiallyFilled,
+        PartiallyFilled
+    ));
     assert!(!OrderLifecycle::can_transition(Filled, Filled));
 }
 
@@ -64,8 +75,14 @@ fn a_submitted_order_is_tracked_until_completed() {
     assert!(ack.accepted);
     assert_eq!(manager.in_flight(), 1);
 
-    assert_eq!(OrderManager::<PaperBroker>::status_of(&ack), OrderStatus::Filled);
-    assert!(manager.complete(order.id).is_some(), "completing must stop tracking");
+    assert_eq!(
+        OrderManager::<PaperBroker>::status_of(&ack),
+        OrderStatus::Filled
+    );
+    assert!(
+        manager.complete(order.id).is_some(),
+        "completing must stop tracking"
+    );
     assert!(manager.is_empty());
 }
 
@@ -81,7 +98,10 @@ fn a_duplicate_order_id_is_collapsed_into_its_first_submission() {
     assert!(first.accepted);
 
     let second = block_on(broker.submit_order(&order)).expect("retry must succeed");
-    assert!(!second.accepted, "a retried submission must not double-fill");
+    assert!(
+        !second.accepted,
+        "a retried submission must not double-fill"
+    );
     assert_eq!(second.order_id, order.id);
 }
 

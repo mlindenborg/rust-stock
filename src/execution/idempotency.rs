@@ -13,7 +13,7 @@ use uuid::Uuid;
 ///
 /// Bounded on purpose: an unbounded set is a slow memory leak in a process that
 /// trades for days. Eviction is FIFO, and the most recent orders — the ones a
-//! reconnect would replay — are always retained.
+/// reconnect would replay — are always retained.
 #[derive(Clone, Debug)]
 pub struct IdempotencyLog {
     seen: HashSet<Uuid>,

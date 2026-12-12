@@ -6,7 +6,7 @@
 //! no arming variable. These tests cover the parts a CLI job cannot reach cheaply:
 //! the default, the override path, and exactly which values count as arming.
 
-use rust_news_trading_poc::config::{parse_arming_flag, CliConfig};
+use rust_news_trading_poc::config::{CliConfig, parse_arming_flag};
 use rust_news_trading_poc::{AppConfig, TradingMode};
 
 #[test]
@@ -25,7 +25,16 @@ fn nothing_but_an_explicit_affirmative_arms_live() {
     }
 
     // Absent, empty, and every plausible near-miss must NOT arm.
-    for unarmed in [None, Some(""), Some(" "), Some("0"), Some("no"), Some("on"), Some("armed"), Some("POC_ARM_LIVE")] {
+    for unarmed in [
+        None,
+        Some(""),
+        Some(" "),
+        Some("0"),
+        Some("no"),
+        Some("on"),
+        Some("armed"),
+        Some("POC_ARM_LIVE"),
+    ] {
         assert!(
             !parse_arming_flag(unarmed),
             "{unarmed:?} must not count as arming"

@@ -36,7 +36,7 @@ impl FeatureRecord {
     /// Age of the record in seconds, as of `now`.
     #[must_use]
     pub fn age_secs(&self, now: &DateTime<Utc>) -> f64 {
-        (now - self.computed_at).num_seconds() as f64
+        (*now - self.computed_at).num_seconds() as f64
     }
 }
 

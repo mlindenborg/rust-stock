@@ -67,7 +67,12 @@ impl PositionTracker {
     }
 
     /// Close a position only if it is past its holding target at `now`.
-    pub fn close_if_expired(&mut self, symbol: Symbol, now: &DateTime<Utc>, max_secs: u64) -> Option<Position> {
+    pub fn close_if_expired(
+        &mut self,
+        symbol: Symbol,
+        now: &DateTime<Utc>,
+        max_secs: u64,
+    ) -> Option<Position> {
         let expired = self
             .positions
             .get(&symbol)?

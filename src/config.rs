@@ -265,7 +265,11 @@ impl Default for AppConfig {
 /// present-but-empty variable, which is what CI sets (SS-4).
 #[must_use]
 pub fn parse_arming_flag(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "true" | "yes"))
+    // Case-insensitive on purpose: this is an environment variable a human types
+    // by hand under pressure, and "YES" must not fail closed by accident.
+    value
+        .map(|v| v.trim())
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Whether this shell has armed live trading.
@@ -280,7 +284,11 @@ pub fn live_arming_present() -> bool {
 
 /// CLI overrides. These win over files and environment variables.
 #[derive(Debug, Parser)]
-#[command(name = "rust-news-trading-poc", version, about = "News-driven stock trading POC")]
+#[command(
+    name = "rust-news-trading-poc",
+    version,
+    about = "News-driven stock trading POC"
+)]
 pub struct CliConfig {
     /// Trading mode. `live` additionally requires the arming procedure (spec §10).
     #[arg(long, value_enum, default_value_t = TradingMode::Paper)]
