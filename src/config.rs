@@ -324,6 +324,14 @@ pub struct CliConfig {
     /// Replace the watchlist from the CLI instead of using the configured one.
     #[arg(long, value_delimiter = ',')]
     pub symbols: Option<Vec<String>>,
+
+    /// Run in capture-only mode (no order submission, produces status report).
+    #[arg(long, default_value_t = false)]
+    pub capture_only: bool,
+
+    /// Duration of capture session in seconds (for capture-only mode).
+    #[arg(long, default_value_t = 0)]
+    pub capture_duration_secs: u64,
 }
 
 impl AppConfig {
@@ -436,6 +444,16 @@ impl AppConfig {
             });
         }
 
+        // 5. Check for duplicate tickers in the instrument universe (SS-8)
+        let mut seen = std::collections::HashSet::new();
+        for instr in &self.instruments {
+            if !seen.insert(&instr.symbol) {
+                return Err(ConfigValidationError::DuplicateInstrument {
+                    symbol: instr.symbol.clone(),
+                });
+            }
+        }
+
         Ok(())
     }
 }
@@ -452,6 +470,8 @@ pub enum ConfigValidationError {
     EmptyInstrumentsList,
     #[error("invalid risk limit for '{field}': must be positive")]
     InvalidRiskLimit { field: String },
+    #[error("duplicate instrument symbol '{symbol}' in universe (spec §10)")]
+    DuplicateInstrument { symbol: String },
 }
 
 fn default_news_polling_interval_ms() -> u64 {
