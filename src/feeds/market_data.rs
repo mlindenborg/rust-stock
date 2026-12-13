@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -59,14 +60,20 @@ pub trait MarketDataFeed: Send + Sync {
 pub struct HttpQuoteFeed {
     pub name: String,
     pub options: MarketDataOptions,
+    client: Client,
 }
 
 impl HttpQuoteFeed {
     #[must_use]
     pub fn new(name: impl Into<String>, options: MarketDataOptions) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest client");
         Self {
             name: name.into(),
             options,
+            client,
         }
     }
 }
@@ -85,21 +92,83 @@ impl MarketDataFeed for HttpQuoteFeed {
         &self,
     ) -> Result<(mpsc::Receiver<Quote>, mpsc::Receiver<Trade>), QuoteFeedError> {
         let (quote_tx, quote_rx) = mpsc::channel::<Quote>(2_048);
-        let (trade_tx, trade_rx) = mpsc::channel::<Trade>(2_048);
+        let (_trade_tx, trade_rx) = mpsc::channel::<Trade>(2_048);
 
         let feed_name = self.name.clone();
+        let url = self.options.url.clone();
+        let api_key = self.options.api_key.clone();
+        let symbols = self.options.symbols.clone();
         let interval = self.polling_interval();
+        let client = self.client.clone();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+
+            // Build URL with symbols query parameter
+            let mut poll_url = url.clone();
+            if !symbols.is_empty() {
+                let sym_param = symbols.join(",");
+                let sep = if poll_url.contains('?') { "&" } else { "?" };
+                poll_url = format!("{}={}{}", poll_url, sep, sym_param);
+            }
+
             loop {
                 ticker.tick().await;
-                // TODO(feed): fetch quotes for the watched symbols. Stubbed by SS-6.
-                tracing::debug!(feed = %feed_name, "quote poll loop idle");
+
+                // Build request with optional API key
+                let mut request = client.get(&poll_url);
+                if let Some(key) = &api_key {
+                    request = request.header("Authorization", format!("Bearer {}", key));
+                }
+
+                // Fetch quotes
+                let response = match request.send().await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        tracing::warn!(feed = %feed_name, error = %e, "quote feed request failed");
+                        continue;
+                    }
+                };
+
+                if !response.status().is_success() {
+                    tracing::warn!(
+                        feed = %feed_name,
+                        status = %response.status(),
+                        "quote feed returned non-success status"
+                    );
+                    continue;
+                }
+
+                // Parse quotes
+                let quote_response: QuoteApiResponse = match response.json().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(feed = %feed_name, error = %e, "failed to parse quote response");
+                        continue;
+                    }
+                };
+
+                let quotes = match parse_quote_response(quote_response) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        tracing::warn!(feed = %feed_name, error = %e, "failed to parse quotes");
+                        continue;
+                    }
+                };
+
+                // Send quotes to engine
+                for quote in quotes {
+                    if quote_tx.send(quote).await.is_err() {
+                        tracing::info!(feed = %feed_name, "engine quote channel closed, stopping feed");
+                        return;
+                    }
+                }
+
+                // Note: Trade polling would be a separate endpoint in practice.
+                // For simplicity, we skip trade polling in this POC implementation.
             }
         });
 
-        let _tx = (quote_tx, trade_tx);
         Ok((quote_rx, trade_rx))
     }
 }
@@ -141,4 +210,79 @@ pub enum QuoteFeedError {
 
     #[error("channel closed")]
     ChannelClosed,
+}
+
+/// Generic quote API response structures. Adapt these to match the actual
+/// provider's API schema. The POC assumes a JSON object with "quotes" array.
+#[derive(Debug, Deserialize)]
+struct QuoteApiResponse {
+    quotes: Vec<QuoteApiQuote>,
+}
+
+#[derive(Debug, Deserialize)]
+struct QuoteApiQuote {
+    symbol: String,
+    bid: f64,
+    ask: f64,
+    bid_size: u32,
+    ask_size: u32,
+    #[serde(default)]
+    previous_close: Option<f64>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    timestamp: DateTime<Utc>,
+}
+
+/// Generic trade API response structures (stubbed for future use).
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct TradeApiResponse {
+    trades: Vec<TradeApiTrade>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct TradeApiTrade {
+    symbol: String,
+    price: f64,
+    size: u32,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    timestamp: DateTime<Utc>,
+}
+
+/// Parse the provider's quote JSON response into [`Quote`]s.
+fn parse_quote_response(response: QuoteApiResponse) -> Result<Vec<Quote>, QuoteFeedError> {
+    let mut quotes = Vec::new();
+    for q in response.quotes {
+        let symbol = q.symbol.parse().map_err(|e| {
+            QuoteFeedError::Connection(format!("unknown symbol {}: {}", q.symbol, e))
+        })?;
+        quotes.push(Quote {
+            symbol,
+            bid_price: q.bid,
+            ask_price: q.ask,
+            bid_size: q.bid_size,
+            ask_size: q.ask_size,
+            previous_close: q.previous_close,
+            timestamp: q.timestamp,
+        });
+    }
+    Ok(quotes)
+}
+
+/// Parse the provider's trade JSON response into [`Trade`]s (stubbed for future use).
+#[allow(dead_code)]
+fn parse_trade_response(response: TradeApiResponse) -> Result<Vec<Trade>, QuoteFeedError> {
+    let mut trades = Vec::new();
+    for t in response.trades {
+        let symbol = t.symbol.parse().map_err(|e| {
+            QuoteFeedError::Connection(format!("unknown symbol {}: {}", t.symbol, e))
+        })?;
+        trades.push(Trade {
+            symbol,
+            price: t.price,
+            size: t.size,
+            timestamp: t.timestamp,
+        });
+    }
+    Ok(trades)
 }

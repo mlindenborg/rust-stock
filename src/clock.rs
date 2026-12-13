@@ -8,7 +8,7 @@
 //!   it, so a latency percentile never shows a negative or wildly wrong number
 //!   because the host clock was corrected mid-run.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// A monotonic timestamp. Cheap to copy, and never goes backwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,9 +46,54 @@ impl Default for Mono {
     }
 }
 
+/// Wall-clock timestamp in milliseconds since the Unix epoch.
+///
+/// Used for `t_receive` (spec §16) — the local wall clock when an event arrives.
+/// Subject to NTP stepping/slewing; never use for duration math.
+#[must_use]
+pub fn wall_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time before Unix epoch")
+        .as_millis() as i64
+}
+
+/// Verdict of a clock-drift check against a reference source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DriftVerdict {
+    /// Drift is within the allowed tolerance.
+    Ok,
+    /// Clock is slewing (drifting continuously) beyond tolerance.
+    Drifting { drift_ms: f64 },
+    /// Clock stepped (jumped) backward or forward beyond tolerance.
+    Stepped { step_back_ms: f64 },
+}
+
+/// Assess whether the local clock has drifted or stepped relative to a reference.
+///
+/// `local_ms` — local wall clock reading (e.g. from `wall_now_ms()`).
+/// `reference_ms` — trusted reference reading (e.g. from NTP or a GPS source).
+/// `tolerance_ms` — maximum allowed absolute difference before flagging.
+pub fn assess_drift(local_ms: f64, reference_ms: f64, tolerance_ms: f64) -> DriftVerdict {
+    let diff = local_ms - reference_ms;
+    if diff.abs() <= tolerance_ms {
+        return DriftVerdict::Ok;
+    }
+    // A large negative diff suggests the clock stepped backward.
+    if diff < -tolerance_ms {
+        DriftVerdict::Stepped {
+            step_back_ms: diff.abs(),
+        }
+    } else {
+        // A large positive diff suggests slewing forward.
+        DriftVerdict::Drifting { drift_ms: diff }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
 
     #[test]
     fn monotonic_time_only_moves_forward() {
@@ -65,5 +110,29 @@ mod tests {
         let later = Mono::now();
         assert_eq!(earlier.micros_since(later), 0);
         assert_eq!(earlier.millis_since(later), 0.0);
+    }
+
+    #[test]
+    fn wall_now_ms_returns_epoch_milliseconds() {
+        let ms = wall_now_ms();
+        assert!(ms > 1_700_000_000_000); // After year 2023
+        let parsed = chrono::DateTime::from_timestamp_millis(ms).expect("must parse");
+        assert!(parsed <= Utc::now());
+    }
+
+    #[test]
+    fn drift_is_judged_separately_for_slewing_and_stepping() {
+        assert_eq!(assess_drift(0.0, 0.0, 50.0), DriftVerdict::Ok);
+        assert_eq!(assess_drift(40.0, 0.0, 50.0), DriftVerdict::Ok);
+
+        match assess_drift(200.0, 0.0, 50.0) {
+            DriftVerdict::Drifting { drift_ms } => assert_eq!(drift_ms, 200.0),
+            other => panic!("expected drifting, got {other:?}"),
+        }
+
+        match assess_drift(-500.0, 0.0, 50.0) {
+            DriftVerdict::Stepped { step_back_ms } => assert_eq!(step_back_ms, 500.0),
+            other => panic!("expected stepped, got {other:?}"),
+        }
     }
 }

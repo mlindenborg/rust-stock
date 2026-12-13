@@ -25,6 +25,7 @@
 //! | [`execution`] | Broker and provider-adapter seams, order tracking, idempotency |
 //! | [`positions`] | Position tracking and the exit policy |
 //! | [`persistence`] | Audit schema and the off-critical-path writer |
+//! | [`capture`]   | Append-only JSONL sinks, schema-versioned writers, parquet export stub |
 //! | [`telemetry`] | Latency percentiles and structured logging |
 //! | [`config`] | File + environment configuration |
 //! | [`clock`] | Monotonic timestamps for durations |
@@ -33,6 +34,7 @@
 //! See `README.md` for deviations from spec §11.
 
 pub mod cache;
+pub mod capture;
 pub mod clock;
 pub mod config;
 pub mod engine;
@@ -55,6 +57,10 @@ pub use model::{
     Quote, RuleDecision, Sentiment, Symbol,
 };
 pub use strategy::Evaluator;
+pub use telemetry::metric_registry::{
+    DECISION_TO_ORDER_SUBMIT_MS, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,
+    STAGE_CACHE_LOOKUP_MS, STAGE_RULES_MS,
+};
 
 /// Crate version, for startup logs and `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

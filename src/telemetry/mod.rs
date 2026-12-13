@@ -1,8 +1,14 @@
-//! Telemetry (spec §11): application-side latency percentiles and structured
-//! logging. No Prometheus exporter or OpenTelemetry bridge yet — those are
-//! "optional dependencies" deferred by SS-6.
+//! Telemetry (spec §9, §11): clocks, per-stage timing, named metric streams with
+//! aggregation and a Prometheus-compatible exporter, and structured logging with
+//! secret redaction.
 
+pub mod metric_registry;
 pub mod metrics;
+pub mod spans;
 pub mod tracing;
 
+pub use metric_registry::{
+    GAUGES, METRIC_COUNT, METRIC_HELP, METRIC_NAMES, Metric, MetricId, MetricRegistry,
+};
 pub use metrics::{LatencySnapshot, LatencyTracker};
+pub use spans::{MAX_STAGES, StageTimer};

@@ -42,8 +42,17 @@ zstd = "0.13"
 # SHA-256 manifest generation for data-lake integrity (SS-14)
 sha2 = "0.10"
 
-# Parquet export stub — OFFLINE transform only, never on hot path (SS-14)
-parquet = { version = "53", default-features = false }
+# Parquet export — OFFLINE transform only, never on hot path (SS-14)
+parquet = { version = "53", default-features = false, features = ["arrow"] }
+
+# Arrow for Parquet export (SS-14)
+arrow = { version = "53", default-features = false, features = ["json"] }
+
+# Bounded channel for async capture writer (spec §9, SS-14)
+crossbeam-channel = "0.5"
+
+# One-shot channel for responses from writer thread
+oneshot = "0.1"
 
 # --- Required by modules that already exist ---------------------------------
 async-trait = "0.1"                         # async methods in the feed traits
@@ -57,10 +66,17 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [dev-dependencies]
 mockall = "0.13"
 wiremock = "0.6"
+criterion = "0.5"
+tempfile = "3"
 
 [[bin]]
 name = "rust-news-trading-poc"
 path = "src/main.rs"
+
+[[bench]]
+name = "capture_latency"
+path = "benches/capture_latency.rs"
+harness = false
 
 # SS-6 asks for the spec §4 core dependency set to be declared up front.
 # Three of those (`sqlx`, `time`, `tokio-tungstenite`) have no caller yet — they
