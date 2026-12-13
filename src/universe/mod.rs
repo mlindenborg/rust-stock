@@ -135,6 +135,15 @@ impl UniverseStatus<'_> {
             Self::Unknown => Some(ReasonCode::UnknownSymbol),
         }
     }
+
+    /// Audit reason for a rejected symbol, `CODE: detail`; `None` when allowed.
+    ///
+    /// The one method the engine needs, so the reject path never has to
+    /// re-derive (or default) a reason it was not given.
+    #[must_use]
+    pub fn rejection_reason(&self) -> Option<String> {
+        Some(self.reason_code()?.with_detail(self.detail()?))
+    }
 }
 
 /// Why an allowlist could not be built at all.
@@ -441,6 +450,24 @@ mod tests {
         // Fail-closed: a rejection is a rejection, whichever kind it is.
         assert!(!allowlist.lookup("MSFT").is_allowed());
         assert!(!allowlist.lookup("NVDA").is_allowed());
+    }
+
+    /// The audit reason is derivable without a default to fall back on, and it
+    /// separates an exclusion from an unknown symbol.
+    #[test]
+    fn rejection_reasons_name_the_reason_code_and_the_detail() {
+        let allowlist =
+            Allowlist::build(&[row("AAPL"), excluded("MSFT", "thin liquidity")]).expect("builds");
+
+        assert_eq!(allowlist.lookup("AAPL").rejection_reason(), None);
+        assert_eq!(
+            allowlist.lookup("MSFT").rejection_reason().as_deref(),
+            Some("INSTRUMENT_EXCLUDED: thin liquidity")
+        );
+        assert_eq!(
+            allowlist.lookup("NVDA").rejection_reason().as_deref(),
+            Some("UNKNOWN_SYMBOL: unknown symbol: not listed in instruments.toml")
+        );
     }
 
     #[test]

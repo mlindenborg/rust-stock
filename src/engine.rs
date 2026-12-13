@@ -249,20 +249,34 @@ impl Engine {
 
             // Re-read: an exit may have just closed the position.
             let existing_position = self.positions.get(event.symbol).cloned();
-            let quote = self.quote_cache.get(&event.symbol).cloned();
-            if quote.is_none() {
-                tracing::warn!(symbol = %event.symbol, "no cached quote available");
-            }
+
+            // Cheapest gate first (addendum §1.3): the universe allowlist. An
+            // excluded or unknown symbol is rejected before any quote lookup or
+            // rule work, and recorded as a NO-BUY decision with a stable reason
+            // code rather than silently dropped. It runs after `consider_exits`
+            // above so a position opened before the symbol was excluded can
+            // still be managed out.
+            let rejected = self
+                .universe
+                .lookup(event.symbol.as_str())
+                .rejection_reason();
+
+            let quote = if rejected.is_some() {
+                // A rejected symbol never reaches the evaluator, so its quote
+                // is not needed — do not clone it or warn about its absence.
+                None
+            } else {
+                let quote = self.quote_cache.get(&event.symbol).cloned();
+                if quote.is_none() {
+                    tracing::warn!(symbol = %event.symbol, "no cached quote available");
+                }
+                quote
+            };
 
             let rules_started = Mono::now();
-            // Cheapest gate first (addendum §1.3): the universe allowlist. An
-            // excluded or unknown symbol fails closed to NO-BUY before any rule
-            // work. It runs after `consider_exits` above so a position opened
-            // before the symbol was excluded can still be managed out.
-            let universe_status = self.universe.lookup(event.symbol.as_str());
-            let decision = match universe_status.reason_code() {
-                Some(code) => RuleDecision::NoBuy {
-                    reason: code.with_detail(universe_status.detail().unwrap_or_default()),
+            let decision = match rejected {
+                Some(reason) => RuleDecision::NoBuy {
+                    reason,
                     config_version: self.config.config_version.clone(),
                 },
                 None => self
