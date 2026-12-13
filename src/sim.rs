@@ -179,6 +179,22 @@ pub struct PositionLine {
     pub last_mid: f64,
 }
 
+/// One position that was closed by an exit order (SS-21).
+#[derive(Clone, Debug)]
+pub struct ClosedPositionLine {
+    pub symbol: Symbol,
+    pub quantity: u32,
+    /// The price the venue reported for the entry fill.
+    pub entry_price: f64,
+    /// The price the venue reported for the exit fill.
+    pub exit_price: f64,
+    /// Net of the slippage the venue charged on both legs.
+    pub net_pnl: f64,
+    pub currency: String,
+    /// The rule that triggered the exit.
+    pub reason_code: String,
+}
+
 /// Latency percentiles for the spec §9 set, in microseconds.
 #[derive(Clone, Copy, Debug)]
 pub struct LatencyLine {
@@ -199,6 +215,11 @@ pub struct SessionReport {
     pub orders: Vec<OrderLine>,
     /// Positions opened, marked to the last quote.
     pub positions: Vec<PositionLine>,
+    /// Positions that were closed by an exit order, with the reason.
+    pub closed_positions: Vec<ClosedPositionLine>,
+    /// Realised P&L across every closed position, normalised into the base
+    /// currency (SS-21).
+    pub realised_pnl_base: f64,
     /// Unrealised P&L, normalised into the base currency.
     pub unrealised_pnl_base: f64,
     /// The base currency the P&L is expressed in.
@@ -302,6 +323,47 @@ pub async fn run_scenario(
         })
         .collect();
 
+    // Exits the engine actually executed, with the realised P&L it recorded.
+    // Sourced from the audit trail rather than recomputed, so what the report
+    // shows is what the engine saw (SS-21).
+    let mut closed_positions = Vec::new();
+    for record in engine.audit_records() {
+        if let AuditRecord::Exit {
+            symbol,
+            quantity,
+            entry_price,
+            exit_price,
+            net_pnl,
+            currency,
+            reason_code,
+            ..
+        } = record
+        {
+            closed_positions.push(ClosedPositionLine {
+                symbol,
+                quantity,
+                entry_price,
+                exit_price,
+                net_pnl,
+                currency,
+                reason_code,
+            });
+        }
+    }
+
+    let fx = engine.config().fx_cache().0;
+    let base_currency = fx.base().to_string();
+    let now = chrono::Utc::now();
+    let realised_pnl_base: f64 = closed_positions
+        .iter()
+        .map(|closed| {
+            let currency = crate::venues::Currency::parse(&closed.currency)
+                .unwrap_or_else(|_| fx.base().clone());
+            fx.to_base(closed.net_pnl, &currency, now)
+                .unwrap_or(closed.net_pnl)
+        })
+        .sum();
+
     // Positions, marked at the bid: a long is worth only what someone will pay.
     let mut positions = Vec::new();
     for symbol in engine.position_tracker().symbols() {
@@ -328,9 +390,6 @@ pub async fn run_scenario(
     // Unrealised P&L, normalised into the base currency through the FX cache so
     // a USD-denominated position is not compared to a DKK limit as if they were
     // the same unit (SS-10).
-    let fx = engine.config().fx_cache().0;
-    let base_currency = fx.base().to_string();
-    let now = chrono::Utc::now();
     let unrealised_pnl_base: f64 = positions
         .iter()
         .map(|position| {
@@ -359,6 +418,8 @@ pub async fn run_scenario(
         decisions: decision_lines,
         orders: order_lines,
         positions,
+        closed_positions,
+        realised_pnl_base,
         unrealised_pnl_base,
         base_currency,
         latency,
@@ -405,7 +466,11 @@ pub fn render(report: &SessionReport) -> String {
         );
     }
 
-    let _ = writeln!(out, "\n--- positions ({}) ---", report.positions.len());
+    let _ = writeln!(
+        out,
+        "\n--- positions still open ({}) ---",
+        report.positions.len()
+    );
     for position in &report.positions {
         let _ = writeln!(
             out,
@@ -418,19 +483,54 @@ pub fn render(report: &SessionReport) -> String {
         );
     }
 
-    let _ = writeln!(out, "\n--- P&L (unrealised, {}) ---", report.base_currency);
     let _ = writeln!(
         out,
-        "  {:+.2} {}",
-        report.unrealised_pnl_base, report.base_currency
+        "\n--- positions closed ({}) ---",
+        report.closed_positions.len()
+    );
+    for closed in &report.closed_positions {
+        let _ = writeln!(
+            out,
+            "  {} sold {} @ {} (bought {}) -> {:+.2} {} [{}]",
+            closed.symbol,
+            closed.quantity,
+            closed.exit_price,
+            closed.entry_price,
+            closed.net_pnl,
+            closed.currency,
+            closed.reason_code
+        );
+    }
+    if report.closed_positions.is_empty() {
+        let _ = writeln!(
+            out,
+            "  none: an exit fires on the holding deadline or a price rule, and this"
+        );
+        let _ = writeln!(
+            out,
+            "  scenario runs in milliseconds, so neither is reached"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n--- P&L (realised {:+.2} {}, unrealised {:+.2} {}) ---",
+        report.realised_pnl_base,
+        report.base_currency,
+        report.unrealised_pnl_base,
+        report.base_currency
     );
     let _ = writeln!(
         out,
-        "  no position closes yet — exits do not submit orders (SS-21), so this is mark-to-market"
+        "  unrealised marks open positions at the bid, not the mid: a long is worth"
     );
     let _ = writeln!(
         out,
-        "  a fresh long always starts negative here: the venue charged the spread and slippage on entry"
+        "  only what someone will pay, and a fresh one starts negative because the"
+    );
+    let _ = writeln!(
+        out,
+        "  venue already charged the spread and slippage on entry"
     );
 
     let _ = writeln!(out, "\n--- latency ---");

@@ -27,6 +27,24 @@ pub enum AuditRecord {
         detail: String,
     },
     Order(Order),
+    /// A closed position: what was sold, at what price, and the net result.
+    ///
+    /// This is the only place realised P&L lives, and it is recorded at the
+    /// moment of the close (SS-21) rather than derived later, so the number in
+    /// the audit trail is the number the engine actually saw.
+    Exit {
+        event_id: Uuid,
+        symbol: Symbol,
+        quantity: u32,
+        /// The price the position was opened at, as the venue reported it.
+        entry_price: f64,
+        /// The price the exit filled at, as the venue reported it.
+        exit_price: f64,
+        /// Net of the slippage the venue charged on both legs, in `currency`.
+        net_pnl: f64,
+        currency: String,
+        reason_code: String,
+    },
     Latency(LatencySnapshot),
 }
 
@@ -38,6 +56,7 @@ impl AuditRecord {
             Self::Event(_) => "events",
             Self::Decision { .. } => "decisions",
             Self::Order(_) => "orders",
+            Self::Exit { .. } => "fills",
             Self::Latency(_) => "latency_samples",
         }
     }

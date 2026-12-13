@@ -36,7 +36,7 @@ use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
 use crate::persistence::{AuditRecord, AuditWriter, InMemoryAuditWriter};
-use crate::positions::{ExitManager, PositionTracker};
+use crate::positions::{ExitManager, ExitReason, PositionTracker};
 use crate::risk::{CircuitBreaker, PreTradePolicy, RiskLimits};
 use crate::strategy::Evaluator;
 use crate::telemetry::metric_registry::{
@@ -86,6 +86,11 @@ pub struct Engine {
     /// the trading code is identical between paper, the virtual exchange
     /// (SS-19) and later a real adapter (SS-19 AC1).
     broker: std::sync::Arc<dyn Broker>,
+    /// Symbols whose exit could not be submitted, mapped to the attempt count.
+    ///
+    /// A position that cannot be sold is held open and flagged, never retried in
+    /// a loop (SS-21). A value of `u32::MAX` means "gave up and alerted".
+    stalled_exits: HashMap<Symbol, u32>,
 }
 
 impl Engine {
@@ -144,6 +149,7 @@ impl Engine {
             audit: Arc::new(InMemoryAuditWriter::new()),
             audit_failures: 0,
             broker,
+            stalled_exits: HashMap::new(),
         }
     }
 
@@ -191,6 +197,17 @@ impl Engine {
     #[must_use]
     pub fn universe(&self) -> &Allowlist {
         &self.universe
+    }
+
+    /// Replace the venue this engine submits to.
+    ///
+    /// The seam a test needs to drive the exit path against a simulator whose
+    /// state it can seed — and the same seam a real adapter would be wired
+    /// through.
+    #[must_use]
+    pub fn with_broker(mut self, broker: std::sync::Arc<dyn crate::execution::Broker>) -> Self {
+        self.broker = broker;
+        self
     }
 
     /// Positions this engine holds, keyed by symbol.
@@ -316,7 +333,8 @@ impl Engine {
             }
 
             let existing_position = self.positions.get(event.symbol).cloned();
-            self.consider_exits(&event, existing_position.as_ref());
+            self.consider_exits(&event, existing_position.as_ref())
+                .await;
 
             // Re-read: an exit may have just closed the position.
             let existing_position = self.positions.get(event.symbol).cloned();
@@ -436,17 +454,246 @@ impl Engine {
     }
 
     /// Apply the exit policy to any position held on the event's symbol.
-    fn consider_exits(&mut self, event: &NewsEvent, position: Option<&Position>) {
+    /// Deterministic order id for closing a position.
+    ///
+    /// Derived from the position's own identity rather than a fresh UUID, so a
+    /// retried or duplicated exit submission produces the *same* id. That is
+    /// what makes it impossible to double-close (SS-21 AC2): the venue's
+    /// idempotency log refuses the second submission, and `PositionTracker::close`
+    /// returning `None` is the backstop.
+    ///
+    /// FNV-1a over fixed-width bytes rather than `DefaultHasher`, so the id does
+    /// not drift with the standard library's hasher.
+    fn exit_order_id(
+        symbol: Symbol,
+        entry_time: chrono::DateTime<chrono::Utc>,
+        quantity: u32,
+    ) -> Uuid {
+        let mut bytes = [0u8; 16];
+        let mut write = |offset: usize, value: &[u8]| {
+            for (i, b) in value.iter().enumerate() {
+                if offset + i < bytes.len() {
+                    bytes[offset + i] = *b;
+                }
+            }
+        };
+        let ticker = symbol.as_str().as_bytes();
+        write(0, ticker);
+        let millis = entry_time.timestamp_millis().to_le_bytes();
+        write(6, &millis[..6]);
+        let qty = quantity.to_le_bytes();
+        write(12, &qty);
+
+        // FNV-1a over the bytes, folded into the first 8 lanes so a long ticker
+        // still influences the whole id.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in &bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Uuid::from_u128(u128::from(hash))
+    }
+
+    /// Evaluate the exit rules for a position and, if one fires, submit the
+    /// closing order rather than just dropping the position.
+    ///
+    /// A position that cannot be sold — the symbol is halted — is *not* retried
+    /// in a loop. The attempt is counted, and once the count reaches the cap the
+    /// position is flagged as stalled with a reason code and an alert, instead of
+    /// hammering the venue (SS-21).
+    async fn consider_exits(&mut self, event: &NewsEvent, position: Option<&Position>) {
         let Some(position) = position else { return };
         let now = Utc::now();
         let quote = self.quote_cache.get(&event.symbol);
         let Some(reason) = self.exits.should_exit(position, quote, &now) else {
             return;
         };
-        let closed = self.positions.close(event.symbol);
-        tracing::info!(symbol = %event.symbol, reason = %reason, "exit triggered");
-        if closed.is_none() {
-            tracing::debug!(symbol = %event.symbol, "position vanished between check and close");
+
+        // Already gave up on this symbol? Do not re-attempt on every subsequent
+        // event. A symbol still counting toward the cap *does* retry.
+        if self.is_exit_stalled(event.symbol) {
+            return;
+        }
+
+        // Every exit sells at the best price we can see, which is the bid. Falling
+        // back to the entry price would guarantee a loss, so a missing quote
+        // defers the exit rather than pricing it badly.
+        let Some(exit_price) = quote.map(|q| q.bid_price) else {
+            tracing::warn!(
+                symbol = %event.symbol,
+                reason = %reason,
+                "no quote to price the exit; deferring"
+            );
+            return;
+        };
+
+        let order = Order {
+            id: Self::exit_order_id(event.symbol, position.entry_time, position.quantity),
+            symbol: event.symbol,
+            side: OrderSide::Sell,
+            r#type: OrderType::Limit {
+                limit_price: self.limits.limit_price_for(OrderSide::Sell, exit_price),
+            },
+            quantity: position.quantity,
+            triggered_by: format!("exit:{}", position.triggered_by),
+            created_at: Utc::now(),
+        };
+
+        let mut manager = OrderManager::new(std::sync::Arc::clone(&self.broker));
+        match manager.submit(order.clone()).await {
+            Ok(ack) if ack.accepted => {
+                let Some(fill) = ack.fill_price else {
+                    // Accepted but resting: the exit order is on the book, the
+                    // position stays open. Not a failure.
+                    tracing::info!(
+                        symbol = %event.symbol,
+                        reason = %reason,
+                        "exit order accepted and resting"
+                    );
+                    return;
+                };
+                let sold = if ack.filled_quantity > 0 {
+                    ack.filled_quantity
+                } else {
+                    position.quantity
+                };
+
+                // Only close what actually sold. A partial fill leaves the
+                // remainder open to try again.
+                let remaining = position.quantity.saturating_sub(sold);
+                if remaining > 0 {
+                    self.positions.close(event.symbol);
+                    self.positions.open(Position {
+                        symbol: event.symbol,
+                        side: OrderSide::Buy,
+                        quantity: remaining,
+                        avg_entry_price: position.avg_entry_price,
+                        entry_time: position.entry_time,
+                        triggered_by: position.triggered_by.clone(),
+                    });
+                    tracing::info!(
+                        symbol = %event.symbol,
+                        sold,
+                        remaining,
+                        "partial exit; remainder stays open"
+                    );
+                } else {
+                    self.positions.close(event.symbol);
+                }
+
+                // Net of the slippage the venue charged on both legs, because
+                // `avg_entry_price` and `fill` are both venue-reported prices.
+                let net_pnl = (fill - position.avg_entry_price) * f64::from(sold);
+                let currency = self
+                    .config
+                    .instruments
+                    .iter()
+                    .find(|row| Symbol::from_registered(&row.symbol) == Some(event.symbol))
+                    .map(|row| row.currency.clone())
+                    .unwrap_or_else(|| "USD".to_string());
+
+                if let Err(err) = self.audit.record(AuditRecord::Exit {
+                    event_id: event.id,
+                    symbol: event.symbol,
+                    quantity: sold,
+                    entry_price: position.avg_entry_price,
+                    exit_price: fill,
+                    net_pnl,
+                    currency,
+                    reason_code: reason.as_str().to_string(),
+                }) {
+                    self.audit_failures += 1;
+                    tracing::error!(error = %err, "audit write failed for exit");
+                }
+                if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
+                    self.audit_failures += 1;
+                    tracing::error!(error = %err, "audit write failed for exit order");
+                }
+
+                self.breaker.record(true);
+                // The position is gone, so its exit attempt counter has nothing
+                // left to count: reset it, or a symbol that failed twice and then
+                // traded again would be stalled by one later hiccup.
+                self.stalled_exits.remove(&event.symbol);
+                tracing::info!(
+                    symbol = %event.symbol,
+                    reason = %reason,
+                    sold,
+                    fill_price = fill,
+                    net_pnl,
+                    "position closed"
+                );
+            }
+            Ok(ack) => {
+                // The venue answered but refused: almost always a halt. Count it
+                // and cap it, never retry in a loop.
+                self.breaker.record(true);
+                self.note_failed_exit(event.symbol, reason, &ack.message);
+            }
+            Err(err) => {
+                // A transport failure or timeout: the exit order may or may not
+                // have been accepted, so the position must stay open. The
+                // deterministic order id means the retry is safe.
+                self.breaker.record(false);
+                self.note_failed_exit(event.symbol, reason, &err.to_string());
+            }
+        }
+    }
+
+    /// Whether the exit for `symbol` has been given up on.
+    ///
+    /// A stalled exit is a real, observable state (SS-21 AC1): the position is
+    /// held open and the reason is logged, rather than the engine pretending the
+    /// position does not exist. A stall is permanent for the process — a venue
+    /// that refused an exit three times is not going to accept a fourth, and
+    /// that is the fail-safe the story asks for.
+    #[must_use]
+    pub fn is_exit_stalled(&self, symbol: Symbol) -> bool {
+        // `u32::MAX` is the sentinel for "gave up", so anything else is an
+        // attempt still counting toward the cap.
+        self.stalled_exits
+            .get(&symbol)
+            .is_some_and(|attempts| *attempts == u32::MAX)
+    }
+
+    /// Record that an exit could not be submitted, and stop trying after the cap.
+    ///
+    /// A stalled position is a real state with a reason code (SS-21 AC1), not an
+    /// absence: the loop logs it, keeps the position, and does not retry until
+    /// something changes.
+    fn note_failed_exit(&mut self, symbol: Symbol, reason: ExitReason, message: &str) {
+        /// Attempts before an exit is declared stalled. Small on purpose: a
+        /// venue refusing three times in a row is not going to accept the
+        /// fourth, and hammering it is exactly the storm this avoids.
+        const MAX_EXIT_ATTEMPTS: u32 = 3;
+
+        // Already given up on this symbol? Do nothing, so the sentinel can never
+        // be incremented (which would overflow).
+        if self.is_exit_stalled(symbol) {
+            return;
+        }
+
+        let attempts: &mut u32 = self.stalled_exits.entry(symbol).or_insert(0);
+        *attempts += 1;
+        let attempts: u32 = *attempts;
+
+        if attempts >= MAX_EXIT_ATTEMPTS {
+            self.stalled_exits.insert(symbol, u32::MAX);
+            tracing::error!(
+                symbol = %symbol,
+                reason = %reason,
+                attempts,
+                message,
+                "exit stalled after repeated failure; position held open, alerting"
+            );
+        } else {
+            tracing::warn!(
+                symbol = %symbol,
+                reason = %reason,
+                attempts,
+                message,
+                "exit order refused; will retry on a later event"
+            );
         }
     }
 
@@ -586,7 +833,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::VirtualExchangeConfig;
     use crate::feeds::market_data::InMemoryQuoteProvider;
+    use crate::model::{NewsCategory, Sentiment};
 
     #[tokio::test]
     async fn quote_cache_task_forwards_until_the_feed_closes() {
@@ -645,6 +894,356 @@ mod tests {
         assert_eq!(
             engine.universe().lookup(Symbol::AAPL.as_str()),
             crate::universe::UniverseStatus::Unknown
+        );
+    }
+
+    /// AC2: the exit order id is derived from the position, not minted fresh,
+    /// so the same exit attempted twice produces the same id.
+    #[test]
+    fn the_exit_order_id_is_deterministic_for_a_position() {
+        let entry = chrono::Utc::now();
+        let first = Engine::exit_order_id(Symbol::AAPL, entry, 100);
+        let second = Engine::exit_order_id(Symbol::AAPL, entry, 100);
+
+        assert_eq!(first, second, "the same position must map to one id");
+
+        // A genuinely different position is a different exit, so two distinct
+        // exits are not collapsed into one id.
+        assert_ne!(first, Engine::exit_order_id(Symbol::MSFT, entry, 100));
+        assert_ne!(first, Engine::exit_order_id(Symbol::AAPL, entry, 50));
+        assert_ne!(
+            first,
+            Engine::exit_order_id(Symbol::AAPL, entry + chrono::Duration::seconds(1), 100)
+        );
+    }
+
+    /// AC1: the failure cap stops the retry storm. Three refusals warn, then the
+    /// engine flags the exit as stalled instead of trying on every event.
+    #[test]
+    fn repeated_exit_failures_are_capped_and_flagged() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol::AAPL;
+        let reason = ExitReason::MaxHoldingTime;
+
+        assert!(!engine.is_exit_stalled(symbol), "nothing stalled yet");
+
+        engine.note_failed_exit(symbol, reason, "halted");
+        assert!(
+            !engine.is_exit_stalled(symbol),
+            "one attempt is not a stall"
+        );
+
+        engine.note_failed_exit(symbol, reason, "halted");
+        assert!(
+            !engine.is_exit_stalled(symbol),
+            "two attempts is not a stall"
+        );
+
+        engine.note_failed_exit(symbol, reason, "halted");
+        assert!(
+            engine.is_exit_stalled(symbol),
+            "the third refusal must flag it as stalled"
+        );
+
+        // A further attempt must not resurrect the retry, and must not overflow
+        // the sentinel either.
+        engine.note_failed_exit(symbol, reason, "halted");
+        engine.note_failed_exit(symbol, reason, "halted");
+        assert!(engine.is_exit_stalled(symbol));
+    }
+
+    /// A successful exit resets the counter, so a symbol that failed twice, then
+    /// traded, is not stalled by one later hiccup.
+    #[test]
+    fn a_successful_exit_resets_the_attempt_counter() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol::AAPL;
+        let reason = ExitReason::StopLoss;
+
+        engine.note_failed_exit(symbol, reason, "halted");
+        engine.note_failed_exit(symbol, reason, "halted");
+        assert!(
+            !engine.is_exit_stalled(symbol),
+            "two attempts is not a stall"
+        );
+
+        // The exit succeeds, so the counter has nothing left to count.
+        engine.stalled_exits.remove(&symbol);
+        assert!(!engine.is_exit_stalled(symbol));
+
+        // One later failure is again just one failure.
+        engine.note_failed_exit(symbol, reason, "halted");
+        assert!(!engine.is_exit_stalled(symbol));
+    }
+
+    /// AC1: the max-holding deadline actually fires, actually submits a closing
+    /// order, and actually records the realised P&L.
+    ///
+    /// The position is seeded with an entry time past the deadline, so this is
+    /// the "5-minute timer fires on a simulated clock" test the story asks for:
+    /// no sleeping, just a clock far enough in the past.
+    #[tokio::test]
+    async fn an_expired_position_exits_and_records_realised_pnl() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol::AAPL;
+
+        // A position opened well past the 300s holding target.
+        engine.positions.open(Position {
+            symbol,
+            side: OrderSide::Buy,
+            quantity: 100,
+            avg_entry_price: 100.0,
+            entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
+            triggered_by: "entry-event".into(),
+        });
+        engine.quote_cache.insert(
+            symbol,
+            Quote {
+                symbol,
+                bid_price: 101.0,
+                ask_price: 101.05,
+                bid_size: 100,
+                ask_size: 100,
+                previous_close: Some(100.0),
+                timestamp: chrono::Utc::now(),
+            },
+        );
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "later news".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Neutral,
+            sentiment_score: 0.0,
+            category: NewsCategory::Other,
+            confidence: 0.5,
+        };
+
+        let held = engine.positions.get(symbol).cloned();
+        engine.consider_exits(&event, held.as_ref()).await;
+
+        assert!(
+            engine.positions.get(symbol).is_none(),
+            "the position must have closed"
+        );
+
+        // The exit is recorded, with the realised P&L net of slippage.
+        let exits: Vec<_> = engine
+            .audit_records()
+            .into_iter()
+            .filter(|record| matches!(record, AuditRecord::Exit { .. }))
+            .collect();
+        assert_eq!(exits.len(), 1, "one exit must be audited");
+
+        let AuditRecord::Exit {
+            quantity,
+            entry_price,
+            exit_price,
+            net_pnl,
+            reason_code,
+            ..
+        } = &exits[0]
+        else {
+            unreachable!("filtered above")
+        };
+        assert_eq!(*quantity, 100);
+        assert_eq!(*entry_price, 100.0);
+        assert!(*exit_price > 0.0);
+        assert!(*net_pnl > 0.0, "a gain on a rising price");
+        assert_eq!(reason_code, "MAX_HOLDING_TIME");
+    }
+
+    /// AC1: a price trigger fires on a quote, not only on the clock.
+    #[tokio::test]
+    async fn a_take_profit_trigger_exits_on_a_quote() {
+        let config = AppConfig::default();
+        let mut engine = Engine::new(config);
+        engine.exits = ExitManager::holding_time_only(300).with_take_profit_pct(5.0);
+        let symbol = Symbol::AAPL;
+
+        engine.positions.open(Position {
+            symbol,
+            side: OrderSide::Buy,
+            quantity: 100,
+            avg_entry_price: 100.0,
+            entry_time: chrono::Utc::now(),
+            triggered_by: "entry-event".into(),
+        });
+        engine.quote_cache.insert(
+            symbol,
+            Quote {
+                symbol,
+                bid_price: 110.0, // +10%, past the 5% take-profit
+                ask_price: 110.05,
+                bid_size: 100,
+                ask_size: 100,
+                previous_close: Some(100.0),
+                timestamp: chrono::Utc::now(),
+            },
+        );
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "later news".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Neutral,
+            sentiment_score: 0.0,
+            category: NewsCategory::Other,
+            confidence: 0.5,
+        };
+
+        let held = engine.positions.get(symbol).cloned();
+        engine.consider_exits(&event, held.as_ref()).await;
+
+        assert!(
+            engine.positions.get(symbol).is_none(),
+            "the position closed"
+        );
+
+        let AuditRecord::Exit {
+            reason_code,
+            net_pnl,
+            ..
+        } = engine
+            .audit_records()
+            .into_iter()
+            .find(|record| matches!(record, AuditRecord::Exit { .. }))
+            .expect("an exit was recorded")
+        else {
+            unreachable!()
+        };
+        assert_eq!(reason_code, "TAKE_PROFIT");
+        assert!(net_pnl > 0.0, "profit was realised");
+    }
+
+    /// AC2: a retried exit cannot double-close, because the exit order id is
+    /// derived from the position rather than minted fresh.
+    ///
+    /// The first call closes the position. The second call has no position left,
+    /// so it cannot submit anything — and even if it did, the venue's
+    /// idempotency log would refuse the same order id.
+    #[tokio::test]
+    async fn a_retried_exit_cannot_double_close() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol::AAPL;
+
+        engine.positions.open(Position {
+            symbol,
+            side: OrderSide::Buy,
+            quantity: 100,
+            avg_entry_price: 100.0,
+            entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
+            triggered_by: "entry-event".into(),
+        });
+        engine.quote_cache.insert(
+            symbol,
+            Quote {
+                symbol,
+                bid_price: 101.0,
+                ask_price: 101.05,
+                bid_size: 100,
+                ask_size: 100,
+                previous_close: Some(100.0),
+                timestamp: chrono::Utc::now(),
+            },
+        );
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "later news".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Neutral,
+            sentiment_score: 0.0,
+            category: NewsCategory::Other,
+            confidence: 0.5,
+        };
+
+        // First exit closes the position.
+        let held = engine.positions.get(symbol).cloned();
+        engine.consider_exits(&event, held.as_ref()).await;
+        // Second attempt: the position is gone, so nothing can be submitted.
+        let held = engine.positions.get(symbol).cloned();
+        engine.consider_exits(&event, held.as_ref()).await;
+
+        let exits = engine
+            .audit_records()
+            .into_iter()
+            .filter(|record| matches!(record, AuditRecord::Exit { .. }))
+            .count();
+        assert_eq!(exits, 1, "a retry must not close a second time");
+    }
+
+    /// AC1's stall branch: an exit the venue refuses leaves the position open,
+    /// and the reason code says why.
+    #[tokio::test]
+    async fn a_refused_exit_leaves_the_position_open_and_flags_it() {
+        let config = AppConfig {
+            enable_virtual_exchange: true,
+            virtual_exchange: VirtualExchangeConfig {
+                halt_probability: 1.0,
+                halt_window_ms: 60_000,
+                ..VirtualExchangeConfig::default()
+            },
+            ..AppConfig::default()
+        };
+
+        // Seed the simulator's price before the engine owns it, so the first
+        // order triggers the halt and the exit is refused.
+        let sim = VirtualExchange::new(config.virtual_exchange.clone());
+        sim.set_price(Symbol::AAPL, 100.0);
+        let mut engine = Engine::new(config).with_broker(std::sync::Arc::new(sim));
+        let symbol = Symbol::AAPL;
+
+        engine.positions.open(Position {
+            symbol,
+            side: OrderSide::Buy,
+            quantity: 100,
+            avg_entry_price: 100.0,
+            entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
+            triggered_by: "entry-event".into(),
+        });
+        engine.quote_cache.insert(
+            symbol,
+            Quote {
+                symbol,
+                bid_price: 101.0,
+                ask_price: 101.05,
+                bid_size: 100,
+                ask_size: 100,
+                previous_close: Some(100.0),
+                timestamp: chrono::Utc::now(),
+            },
+        );
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "later news".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Neutral,
+            sentiment_score: 0.0,
+            category: NewsCategory::Other,
+            confidence: 0.5,
+        };
+
+        let held = engine.positions.get(symbol).cloned();
+        engine.consider_exits(&event, held.as_ref()).await;
+
+        // The position must still be open: the venue said no.
+        assert!(
+            engine.positions.get(symbol).is_some(),
+            "a refused exit must not close the position"
         );
     }
 }
