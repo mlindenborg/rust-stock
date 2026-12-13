@@ -8,14 +8,20 @@ publish = false
 # Dependency set follows spec §4 as required by SS-6 ("Repo skeleton, workspace
 # layout and pinned Rust toolchain"). Transitive versions are pinned by the
 # committed Cargo.lock.
+#
+# A dependency is declared when the code that needs it is declared, not before.
+# Declaring the spec §4 set up front is what let two whole modules
+# (`src/replay/`, `src/persistence/sqlite_writer.rs`) sit uncompiled for two
+# stories with no build or test signal — see the `[lints]` gate at the bottom,
+# which now fails the build on an unused dependency instead of hiding it.
 
 [dependencies]
 # --- Core set required by SS-6 (spec §4) -------------------------------------
 # Async runtime
 tokio = { version = "1", features = ["full"] }
-# WebSockets (live feed streams)
-tokio-tungstenite = "0.26"
-# HTTP client. Rustls only — no OpenSSL / SChannel / system trust store (spec §4).
+# HTTP client. Rustls only — no OpenSSL / Schannel / system trust store (spec §4).
+# WebSocket feeds: tokio-tungstenite is deliberately NOT declared. `WsFeed` is
+# still a stub, and a dependency with no caller is dead weight, not planning.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -23,18 +29,15 @@ serde_json = "1"
 # Logging and metrics
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-# Audit store: SQLite via sqlx in WAL mode (spec §4, §10)
-sqlx = { version = "0.8", default-features = false, features = [
-    "runtime-tokio",
-    "sqlite",
-    "macros",
-    "migrate",
-] }
 # Configuration: file + environment variables, never secrets in source control
 config = { version = "0.14", default-features = false, features = ["toml"] }
-# Time handling. Wall-clock timestamps still use chrono in the existing domain
-# types; see README "Dependency notes".
-time = { version = "0.3", features = ["serde", "macros", "formatting"] }
+# Wall-clock timestamps use chrono throughout; the `time` crate had no caller.
+#
+# `sqlx` is NOT declared. Its only consumer is `src/persistence/sqlite_writer.rs`,
+# which is not declared in `persistence/mod.rs` and so is not compiled (SS-9),
+# which nothing uses. Re-add `sqlx = { version = "0.8", ... features = [
+# "runtime-tokio", "sqlite", "macros", "migrate"] }` when that module is either
+# wired into the crate or deleted — see the note at the top of that file.
 
 # Data-lake compression (SS-14)
 zstd = "0.13"
@@ -42,10 +45,12 @@ zstd = "0.13"
 # SHA-256 manifest generation for data-lake integrity (SS-14)
 sha2 = "0.10"
 
-# Parquet export — OFFLINE transform only, never on hot path (SS-14)
+# Parquet export — OFFLINE transform only, never on hot path (SS-14).
+# NOTE: the only caller is `capture::writer::export_parquet`, which has no
+# caller itself. Declared for SS-14's export path; goes when that does.
 parquet = { version = "53", default-features = false, features = ["arrow"] }
 
-# Arrow for Parquet export (SS-14)
+# Arrow for Parquet export (SS-14). Same note as `parquet`.
 arrow = { version = "53", default-features = false, features = ["json"] }
 
 # Bounded channel for async capture writer (spec §9, SS-14)
@@ -58,16 +63,15 @@ oneshot = "0.1"
 async-trait = "0.1"                         # async methods in the feed traits
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }  # CLI parsing
-toml = "0.8"                                # config/ TOML documents
 thiserror = "2"                             # typed error enums
 anyhow = "1"                                # main() error handling
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-mockall = "0.13"
-wiremock = "0.6"
 criterion = "0.5"
 tempfile = "3"
+# Parsing config/*.toml in integration tests only.
+toml = "0.8"
 # Property tests for the tick and lot-size rounding helpers across venue
 # profiles (SS-10, AC3). SS-6 deferred this dependency to the story that
 # needed it; this is that story.
@@ -82,23 +86,13 @@ name = "capture_latency"
 path = "benches/capture_latency.rs"
 harness = false
 
-# SS-6 asks for the spec §4 core dependency set to be declared up front.
-# Three of those (`sqlx`, `time`, `tokio-tungstenite`) have no caller yet — they
-# are wired in by the persistence, telemetry and broker-adapter stories. That is
-# a deliberate, per-story dependency decision, not dead weight, so
-# `unused_crate_dependencies` is allowed for the crate rather than each import.
-#
-# When each dependency gets its first caller, remove the feature entry below.
+# Gate the whole thing. `unused_crate_dependencies` is allow-by-default in rustc,
+# so an "allow" entry here changes nothing; these are set to deny so CI's
+# `clippy -D warnings` fails the build on a dependency nobody uses. This is the
+# check whose absence let a not-compiled `src/replay/` and `sqlite_writer.rs`
+# accumulate unnoticed (audit 2026-12-13).
 [lints.rust]
-unused_crate_dependencies = "allow"
-
-# `cargo::unused_dependencies` is a *cargo* lint, not a rustc one, so it needs its
-# own table. SS-6 asks for the spec §4 core set to be declared up front; three of
-# them (`sqlx`, `time`, `tokio-tungstenite`) are waiting on the persistence,
-# telemetry and broker-adapter stories. That is a deliberate per-story decision,
-# not dead weight.
-[lints.cargo]
-unused_dependencies = "allow"
+unused_crate_dependencies = "deny"
 
 [profile.release]
 opt-level = 3

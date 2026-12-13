@@ -1,4 +1,23 @@
 //! SQLite audit writer with WAL mode and bounded async writer (spec §10, §11).
+//! STUB — NOT COMPILED. This file is not declared in `src/persistence/mod.rs`
+//! and has never been built, so it cannot have passed any of SS-9's acceptance
+//! criteria. It also does not compile as written: `Mono::from_nanos_since_epoch`
+//! does not exist, `fault.rs` has a syntax error, and two `.parse().unwrap()`
+//! calls are guaranteed panics. See the 2026-12-13 codebase audit.
+//!
+//! To make this live you must, in order:
+//!   1. add `pub mod sqlite_writer;` to `src/persistence/mod.rs`,
+//!   2. re-add `sqlx = { version = "0.8", default-features = false, features =
+//!      ["runtime-tokio", "sqlite", "macros", "migrate"] }` to Cargo.toml
+//!      (it was removed when this became unreachable, so the unused-dependency
+//!      lint stays green),
+//!   3. fix whatever fails to compile, and
+//!   4. prove the SS-9 acceptance criteria: WAL survives SIGKILL, and queue
+//!      overflow is a counted metric, not a silent block.
+//!
+//! Until then this is reference material, not shipped code.
+//!
+//! --- original doc follows ---
 //!
 //! This module provides a production-ready SQLite audit writer that:
 //! - Runs in WAL mode for concurrent read/write

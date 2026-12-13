@@ -440,8 +440,6 @@ pub struct VenueProfile {
     pub order_types: Vec<OrderTypeSupport>,
     /// Time-in-force values the venue accepts.
     pub time_in_force: Vec<TimeInForceSupport>,
-    /// Smallest order quantity the venue accepts.
-    pub min_order_quantity: LotSize,
     /// Market-data entitlement status for this account.
     pub entitlement: EntitlementStatus,
     /// Calendar identifier, for the session calendar (spec §6).
@@ -453,18 +451,6 @@ impl VenueProfile {
     #[must_use]
     pub fn is_usable(&self) -> bool {
         self.entitlement.is_usable()
-    }
-
-    /// Whether an order type is accepted by this venue.
-    #[must_use]
-    pub fn supports_order_type(&self, order_type: OrderTypeSupport) -> bool {
-        self.order_types.contains(&order_type)
-    }
-
-    /// Whether a time-in-force value is accepted by this venue.
-    #[must_use]
-    pub fn supports_time_in_force(&self, tif: TimeInForceSupport) -> bool {
-        self.time_in_force.contains(&tif)
     }
 
     /// The session containing `instant`, if any.
@@ -768,7 +754,6 @@ mod proptests {
             }],
             order_types: vec![OrderTypeSupport::Limit],
             time_in_force: vec![TimeInForceSupport::Day],
-            min_order_quantity: LotSize::parse(1).expect("valid lot"),
             entitlement: EntitlementStatus::Entitled,
             calendar_id: "XCSE".into(),
         }
@@ -790,7 +775,6 @@ mod proptests {
             }],
             order_types: vec![OrderTypeSupport::Limit],
             time_in_force: vec![TimeInForceSupport::Day],
-            min_order_quantity: LotSize::parse(10).expect("valid lot"),
             entitlement: EntitlementStatus::Entitled,
             calendar_id: "XNAS".into(),
         }
@@ -936,7 +920,6 @@ mod tests {
             ],
             order_types: vec![OrderTypeSupport::Market, OrderTypeSupport::Limit],
             time_in_force: vec![TimeInForceSupport::Day, TimeInForceSupport::Gtc],
-            min_order_quantity: LotSize::parse(1).expect("valid lot"),
             entitlement: EntitlementStatus::Entitled,
             calendar_id: "XCSE".into(),
         }
@@ -959,7 +942,6 @@ mod tests {
             }],
             order_types: vec![OrderTypeSupport::Market, OrderTypeSupport::Limit],
             time_in_force: vec![TimeInForceSupport::Gtc],
-            min_order_quantity: LotSize::parse(1).expect("valid lot"),
             entitlement: EntitlementStatus::Entitled,
             calendar_id: "XNAS".into(),
         }

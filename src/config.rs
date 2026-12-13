@@ -295,8 +295,6 @@ pub struct VenueProfileConfig {
     pub order_types: Vec<String>,
     /// Time-in-force values the venue accepts.
     pub time_in_force: Vec<String>,
-    /// Smallest order quantity the venue accepts.
-    pub min_order_quantity: u32,
     /// Market-data entitlement status for this account.
     #[serde(default)]
     pub entitlement: EntitlementStatus,
@@ -713,9 +711,6 @@ impl AppConfig {
             .map_err(|err| invalid(format!("tick size: {err}")))?;
         let default_lot_size = LotSize::parse(row.default_lot_size)
             .map_err(|err| invalid(format!("lot size: {err}")))?;
-        let min_order_quantity = LotSize::parse(row.min_order_quantity)
-            .map_err(|err| invalid(format!("minimum order quantity: {err}")))?;
-
         let sessions = row
             .sessions
             .iter()
@@ -749,7 +744,6 @@ impl AppConfig {
             sessions,
             order_types,
             time_in_force,
-            min_order_quantity,
             entitlement: row.entitlement,
             calendar_id: row.calendar_id.trim().to_string(),
         })
