@@ -45,6 +45,7 @@ use crate::telemetry::metric_registry::{
 };
 use crate::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use crate::telemetry::spans::StageTimer;
+use crate::universe::Allowlist;
 
 /// Engine-level errors.
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +70,8 @@ pub struct Engine {
     breaker: CircuitBreaker,
     positions: PositionTracker,
     instruments: InstrumentCache,
+    /// Allowlist gate (SS-8): the cheapest check in the event path.
+    universe: Allowlist,
     /// Last quote per symbol. A single-owner map: only the event loop reads and
     /// writes it, so there is no lock on the hot path.
     quote_cache: HashMap<Symbol, Quote>,
@@ -89,6 +92,17 @@ impl Engine {
         // into the struct, so there is exactly one owner of it.
         let instruments = InstrumentCache::new();
         let loaded = instruments.load(&config.instruments);
+        let universe = match Allowlist::build(&config.instruments) {
+            Ok(allowlist) => allowlist,
+            Err(err) => {
+                // Fail closed: an untrustworthy universe trades nothing rather
+                // than guessing which row was meant (spec §10). `AppConfig`
+                // validation already rejects this before an engine is built
+                // from a loaded config; this guards engines built directly.
+                tracing::error!(error = %err, "universe rejected: no instrument is tradable");
+                Allowlist::empty()
+            }
+        };
 
         let evaluator = Evaluator::new();
         let limits = RiskLimits::from_config(&config.risk);
@@ -102,6 +116,7 @@ impl Engine {
         tracing::info!(
             mode = %config.trading_mode,
             instruments = loaded,
+            universe = %universe.coverage(),
             max_holding_secs = config.risk.max_holding_secs,
             p95_target_ms = config.latency_targets.p95_ms,
             "engine created"
@@ -116,6 +131,7 @@ impl Engine {
             breaker,
             positions: PositionTracker::new(),
             instruments,
+            universe,
             quote_cache: HashMap::new(),
             latency: LatencyTracker::default(),
             metrics: MetricRegistry::new(),
@@ -135,6 +151,12 @@ impl Engine {
     #[must_use]
     pub fn instrument_cache(&self) -> &InstrumentCache {
         &self.instruments
+    }
+
+    /// Universe allowlist gate (SS-8), including the coverage it reports.
+    #[must_use]
+    pub fn universe(&self) -> &Allowlist {
+        &self.universe
     }
 
     /// Audit sink, so callers and tests can inspect what would have been written.
@@ -227,15 +249,40 @@ impl Engine {
 
             // Re-read: an exit may have just closed the position.
             let existing_position = self.positions.get(event.symbol).cloned();
-            let quote = self.quote_cache.get(&event.symbol).cloned();
-            if quote.is_none() {
-                tracing::warn!(symbol = %event.symbol, "no cached quote available");
-            }
+
+            // Cheapest gate first (addendum §1.3): the universe allowlist. An
+            // excluded or unknown symbol is rejected before any quote lookup or
+            // rule work, and recorded as a NO-BUY decision with a stable reason
+            // code rather than silently dropped. It runs after `consider_exits`
+            // above so a position opened before the symbol was excluded can
+            // still be managed out.
+            let rejected = self
+                .universe
+                .lookup(event.symbol.as_str())
+                .rejection_reason();
+
+            let quote = if rejected.is_some() {
+                // A rejected symbol never reaches the evaluator, so its quote
+                // is not needed — do not clone it or warn about its absence.
+                None
+            } else {
+                let quote = self.quote_cache.get(&event.symbol).cloned();
+                if quote.is_none() {
+                    tracing::warn!(symbol = %event.symbol, "no cached quote available");
+                }
+                quote
+            };
 
             let rules_started = Mono::now();
-            let decision =
-                self.evaluator
-                    .evaluate(&event, quote.as_ref(), existing_position.as_ref());
+            let decision = match rejected {
+                Some(reason) => RuleDecision::NoBuy {
+                    reason,
+                    config_version: self.config.config_version.clone(),
+                },
+                None => self
+                    .evaluator
+                    .evaluate(&event, quote.as_ref(), existing_position.as_ref()),
+            };
             self.record_decision(&event, &decision);
             // Parse+resolve, cache lookup and rules are not separately measurable
             // inside `evaluate` yet; the three existing marks bound them, and
@@ -473,5 +520,34 @@ mod tests {
         assert!(!engine.breaker_open());
         assert_eq!(engine.latency_snapshot(), (None, None));
         assert!(engine.audit().is_empty());
+    }
+
+    /// The allowlist gate is the first thing the event path consults (SS-8).
+    #[test]
+    fn the_engine_gates_event_handling_on_the_universe() {
+        let engine = Engine::new(AppConfig::default());
+
+        // Every row of the built-in universe is in the allowlist and counts.
+        assert_eq!(engine.universe().coverage().total_rows, 7);
+        // The built-in fallback carries no `as_of`, so it fails closed by
+        // design rather than pretending to be an audited selection.
+        assert!(!engine.universe().lookup(Symbol::AAPL.as_str()).is_allowed());
+    }
+
+    /// An untrustworthy universe trades nothing rather than guessing (SS-8,
+    /// spec §10): the engine falls back to an empty allowlist.
+    #[test]
+    fn an_ambiguous_universe_makes_the_engine_fail_closed() {
+        let mut config = AppConfig::default();
+        let duplicate = config.instruments[0].clone();
+        config.instruments.push(duplicate);
+
+        let engine = Engine::new(config);
+
+        assert!(engine.universe().is_empty());
+        assert_eq!(
+            engine.universe().lookup(Symbol::AAPL.as_str()),
+            crate::universe::UniverseStatus::Unknown
+        );
     }
 }

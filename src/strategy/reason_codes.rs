@@ -24,6 +24,7 @@ pub enum ReasonCode {
     CircuitOpen,
     BrokerRejected,
     UnknownSymbol,
+    InstrumentExcluded,
 }
 
 impl ReasonCode {
@@ -45,6 +46,7 @@ impl ReasonCode {
             Self::CircuitOpen => "CIRCUIT_OPEN",
             Self::BrokerRejected => "BROKER_REJECTED",
             Self::UnknownSymbol => "UNKNOWN_SYMBOL",
+            Self::InstrumentExcluded => "INSTRUMENT_EXCLUDED",
         }
     }
 
@@ -94,6 +96,7 @@ mod tests {
             ReasonCode::CircuitOpen,
             ReasonCode::BrokerRejected,
             ReasonCode::UnknownSymbol,
+            ReasonCode::InstrumentExcluded,
         ] {
             assert_eq!(code.to_string(), code.as_str());
         }
