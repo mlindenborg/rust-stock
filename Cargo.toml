@@ -42,6 +42,9 @@ zstd = "0.13"
 # SHA-256 manifest generation for data-lake integrity (SS-14)
 sha2 = "0.10"
 
+# Parquet export stub — OFFLINE transform only, never on hot path (SS-14)
+parquet = { version = "53", default-features = false }
+
 # --- Required by modules that already exist ---------------------------------
 async-trait = "0.1"                         # async methods in the feed traits
 chrono = { version = "0.4", features = ["serde"] }
