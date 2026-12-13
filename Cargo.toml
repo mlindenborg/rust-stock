@@ -36,6 +36,9 @@ config = { version = "0.14", default-features = false, features = ["toml"] }
 # types; see README "Dependency notes".
 time = { version = "0.3", features = ["serde", "macros", "formatting"] }
 
+# Data-lake compression (SS-14)
+zstd = "0.13"
+
 # --- Required by modules that already exist ---------------------------------
 async-trait = "0.1"                         # async methods in the feed traits
 chrono = { version = "0.4", features = ["serde"] }
