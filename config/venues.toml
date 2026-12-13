@@ -1,0 +1,161 @@
+# Venue profiles (SS-10, spec §6, §10).
+#
+# A venue profile is the venue-scoped half of instrument identity. Tick size,
+# lot size and currency are never defaulted to zero: `VenueRegistry` rejects a
+# profile that cannot state them, and instruments on a rejected venue are then
+# unresolvable rather than silently traded.
+#
+# ## Selection (ADR 001)
+#
+# Only the venues the POC actually activates appear here. ADR 001 selects Nasdaq
+# Nordic as the EU market-data source, so XCSE / XSTO / XHEL / XICE are the real
+# profiles and XNAS is included only so the CI test that live trading is
+# unreachable without arming can prove a second venue behaves correctly. Nothing
+# else is listed: an unused profile is speculative config.
+#
+# ## Session times
+#
+# The session clocks below are PLACEHOLDER values pending verification against
+# each venue's published trading-hours specification, which SS-2's ADR did not
+# record. The model treats them as authoritative once loaded, so they must be
+# corrected against the venue spec before any live use — see the README's open
+# questions table.
+#
+# The offset is a fixed UTC offset, not an IANA time zone: this POC runs EU
+# venues with one offset each, and DST transitions are not modelled (deviation
+# D6).
+
+[[venues]]
+mic = "XCSE"
+currency = "DKK"
+default_tick_size = 0.01
+default_lot_size = 1
+min_order_quantity = 1
+calendar_id = "XCSE"
+entitlement = "entitled"
+order_types = ["MARKET", "LIMIT"]
+time_in_force = ["DAY", "GTC"]
+
+[[venues.sessions]]
+kind = "auction"
+start_local = "09:00"
+end_local = "09:30"
+offset_secs = 3600
+
+[[venues.sessions]]
+kind = "continuous"
+start_local = "09:30"
+end_local = "17:00"
+offset_secs = 3600
+
+[[venues.sessions]]
+kind = "close"
+start_local = "17:00"
+end_local = "17:30"
+offset_secs = 3600
+
+[[venues]]
+mic = "XSTO"
+currency = "SEK"
+default_tick_size = 0.01
+default_lot_size = 1
+min_order_quantity = 1
+calendar_id = "XSTO"
+entitlement = "entitled"
+order_types = ["MARKET", "LIMIT"]
+time_in_force = ["DAY", "GTC"]
+
+[[venues.sessions]]
+kind = "auction"
+start_local = "09:00"
+end_local = "09:30"
+offset_secs = 3600
+
+[[venues.sessions]]
+kind = "continuous"
+start_local = "09:30"
+end_local = "17:25"
+offset_secs = 3600
+
+[[venues.sessions]]
+kind = "close"
+start_local = "17:25"
+end_local = "17:30"
+offset_secs = 3600
+
+[[venues]]
+mic = "XHEL"
+currency = "EUR"
+default_tick_size = 0.01
+default_lot_size = 1
+min_order_quantity = 1
+calendar_id = "XHEL"
+entitlement = "entitled"
+order_types = ["MARKET", "LIMIT"]
+time_in_force = ["DAY", "GTC"]
+
+[[venues.sessions]]
+kind = "auction"
+start_local = "09:00"
+end_local = "09:30"
+offset_secs = 7200
+
+[[venues.sessions]]
+kind = "continuous"
+start_local = "09:30"
+end_local = "17:25"
+offset_secs = 7200
+
+[[venues.sessions]]
+kind = "close"
+start_local = "17:25"
+end_local = "17:30"
+offset_secs = 7200
+
+[[venues]]
+mic = "XICE"
+currency = "ISK"
+default_tick_size = 0.01
+default_lot_size = 1
+min_order_quantity = 1
+calendar_id = "XICE"
+entitlement = "entitled"
+order_types = ["MARKET", "LIMIT"]
+time_in_force = ["DAY", "GTC"]
+
+[[venues.sessions]]
+kind = "auction"
+start_local = "09:00"
+end_local = "09:30"
+offset_secs = 0
+
+[[venues.sessions]]
+kind = "continuous"
+start_local = "09:30"
+end_local = "17:25"
+offset_secs = 0
+
+[[venues.sessions]]
+kind = "close"
+start_local = "17:25"
+end_local = "17:30"
+offset_secs = 0
+
+# Nasdaq US, for the instrument identity tests that need a second venue with
+# different rules. Kept because AC1 requires a two-venue comparison.
+[[venues]]
+mic = "XNAS"
+currency = "USD"
+default_tick_size = 0.01
+default_lot_size = 1
+min_order_quantity = 1
+calendar_id = "XNAS"
+entitlement = "pending"
+order_types = ["MARKET", "LIMIT"]
+time_in_force = ["DAY", "GTC", "IOC"]
+
+[[venues.sessions]]
+kind = "continuous"
+start_local = "09:30"
+end_local = "16:00"
+offset_secs = -18000

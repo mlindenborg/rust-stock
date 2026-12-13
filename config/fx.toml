@@ -1,0 +1,55 @@
+# FX rates for currency-normalised risk limits (SS-10, spec §6, §10).
+#
+# Risk limits are expressed in one currency, so every notional is converted
+# before it is compared against them. This POC trades from a Danish account
+# (ADR 001), so the base currency is DKK.
+#
+# ## Rates
+#
+# Each rate is units of base currency per one unit of `currency`, and carries its
+# own `as_of` and `source`. The base currency itself is definitionally 1.0 and
+# must not be listed: `FxRateCache::new` rejects a row for it, because a
+# configurable base rate would let a typo silently rescale every limit.
+#
+# ## Staleness
+#
+# `max_rate_age_secs` is the oldest a rate may be and still be usable. A rate
+# past it is stale, and converting through it fails closed rather than sizing a
+# position at an exchange rate that no longer holds.
+#
+# ## These rates are placeholders
+#
+# The values below are placeholders so the model, the coverage report and the
+# staleness gate all have something real to act on. They are NOT a live FX feed:
+# sourcing a real rate stream is part of the market-data plan (SS-2), and the
+# overnight pipeline is where rates get refreshed. Until then, a conversion will
+# succeed or fail on these numbers as configured.
+#
+# Round the age generously: rates here are observed once, not continuously.
+[fx]
+base_currency = "DKK"
+max_rate_age_secs = 90000
+
+[[fx.rates]]
+currency = "EUR"
+rate = 7.46
+as_of = "2026-12-13T08:00:00Z"
+source = "placeholder-eur-dkk"
+
+[[fx.rates]]
+currency = "USD"
+rate = 6.32
+as_of = "2026-12-13T08:00:00Z"
+source = "placeholder-usd-dkk"
+
+[[fx.rates]]
+currency = "SEK"
+rate = 0.66
+as_of = "2026-12-13T08:00:00Z"
+source = "placeholder-sek-dkk"
+
+[[fx.rates]]
+currency = "ISK"
+rate = 0.046
+as_of = "2026-12-13T08:00:00Z"
+source = "placeholder-isk-dkk"

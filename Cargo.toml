@@ -68,6 +68,10 @@ mockall = "0.13"
 wiremock = "0.6"
 criterion = "0.5"
 tempfile = "3"
+# Property tests for the tick and lot-size rounding helpers across venue
+# profiles (SS-10, AC3). SS-6 deferred this dependency to the story that
+# needed it; this is that story.
+proptest = "1"
 
 [[bin]]
 name = "rust-news-trading-poc"

@@ -23,59 +23,88 @@
 # its provenance in the same change. Pre-trade screening thresholds
 # (`min_price`, `min_avg_daily_volume`) are read by the risk layer when the
 # screening story lands.
+#
+# ## Identity columns (SS-10)
+#
+# `exchange` is the venue column and holds a MIC (ADR 001 activates XCSE), so
+# `(exchange, isin)` is the instrument's identity and a bare ticker is never
+# enough. `tick_size` and `lot_size` are mandatory: a row without them is
+# rejected by the identity model rather than defaulted to zero, which would
+# silently break every rounding computation.
 
 [[instruments]]
 symbol = "AAPL"
 name = "Apple Inc."
 exchange = "XNAS"
 currency = "USD"
+isin = "US0378331005"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
 
 [[instruments]]
 symbol = "MSFT"
 name = "Microsoft Corporation"
 exchange = "XNAS"
 currency = "USD"
+isin = "US5949181045"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
 
 [[instruments]]
 symbol = "GOOGL"
 name = "Alphabet Inc."
 exchange = "XNAS"
 currency = "USD"
+isin = "US02079K3059"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
 
 [[instruments]]
 symbol = "AMZN"
 name = "Amazon.com Inc."
 exchange = "XNAS"
 currency = "USD"
+isin = "US0231351067"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
 
 [[instruments]]
 symbol = "TSLA"
 name = "Tesla, Inc."
 exchange = "XNAS"
 currency = "USD"
+isin = "US88160R1014"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
 
 [[instruments]]
 symbol = "NVDA"
 name = "NVIDIA Corporation"
 exchange = "XNAS"
 currency = "USD"
+isin = "US67066G1040"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
 
 [[instruments]]
 symbol = "META"
 name = "Meta Platforms, Inc."
 exchange = "XNAS"
 currency = "USD"
+isin = "US30303M1027"
 source = "initial-poc-universe"
 as_of = "2026-12-13T00:00:00Z"
+tick_size = 0.01
+lot_size = 1
