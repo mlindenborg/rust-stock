@@ -525,6 +525,14 @@ pub struct CliConfig {
     /// Replace the watchlist from the CLI instead of using the configured one.
     #[arg(long, value_delimiter = ',')]
     pub symbols: Option<Vec<String>>,
+
+    /// Run in capture-only mode (no order submission, produces status report).
+    #[arg(long, default_value_t = false)]
+    pub capture_only: bool,
+
+    /// Duration of capture session in seconds (for capture-only mode).
+    #[arg(long, default_value_t = 0)]
+    pub capture_duration_secs: u64,
 }
 
 impl AppConfig {
@@ -644,7 +652,19 @@ impl AppConfig {
             });
         }
 
-        // 5. Venue profiles must parse and validate. A malformed profile is a
+        // 5. Duplicate tickers in the instrument universe. `Allowlist::build` above
+        // also rejects them, so this runs first only to report the symbol by
+        // name rather than through the allowlist wrapper (SS-8).
+        let mut seen = std::collections::HashSet::new();
+        for instr in &self.instruments {
+            if !seen.insert(&instr.symbol) {
+                return Err(ConfigValidationError::DuplicateInstrument {
+                    symbol: instr.symbol.clone(),
+                });
+            }
+        }
+
+        // 6. Venue profiles must parse and validate. A malformed profile is a
         // hard stop: instruments would otherwise resolve against venue rules
         // that were never checked (SS-10).
         self.venue_registry()?;
@@ -798,6 +818,8 @@ pub enum ConfigValidationError {
     /// A venue profile row could not be parsed or validated (SS-10).
     #[error("invalid venue profile for '{mic}': {reason}")]
     InvalidVenueProfile { mic: String, reason: String },
+    #[error("duplicate instrument symbol '{symbol}' in universe (spec §10)")]
+    DuplicateInstrument { symbol: String },
     /// The universe could not be built (SS-8).
     #[error(transparent)]
     Universe(#[from] crate::universe::AllowlistError),
