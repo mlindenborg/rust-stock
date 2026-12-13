@@ -11,7 +11,7 @@
 //! at build time). This version is recorded on every `Decision` and `Order`
 //! so that replay can reproduce the exact configuration that produced a result.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -383,6 +383,12 @@ pub struct AppConfig {
     pub enable_virtual_exchange: bool,
     #[serde(default)]
     pub market_data_mode: MarketDataMode,
+    /// News fixture to replay when `market_data_mode = replay` (SS-18).
+    #[serde(default)]
+    pub replay_fixture: Option<PathBuf>,
+    /// Seed for deterministic quote generation during replay (SS-18).
+    #[serde(default = "default_replay_seed")]
+    pub replay_seed: u64,
     pub feeds: FeedConfig,
     pub risk: RiskConfig,
     #[serde(default)]
@@ -407,6 +413,10 @@ pub struct AppConfig {
     pub virtual_exchange: VirtualExchangeConfig,
 }
 
+fn default_replay_seed() -> u64 {
+    42
+}
+
 fn default_config_version() -> String {
     // At build time, this could be set via build.rs or env var.
     // For now, use a placeholder that gets replaced by build script.
@@ -423,6 +433,8 @@ impl Default for AppConfig {
             trading_mode: TradingMode::Paper,
             enable_virtual_exchange: false,
             market_data_mode: MarketDataMode::Live,
+            replay_fixture: Some(PathBuf::from("data/fixtures/strategy_replay.jsonl")),
+            replay_seed: default_replay_seed(),
             feeds: FeedConfig {
                 news: NewsFeedConfig {
                     url: "https://api.example.com/v1/news".into(),
@@ -537,6 +549,14 @@ pub struct CliConfig {
     /// Duration of capture session in seconds (for capture-only mode).
     #[arg(long, default_value_t = 0)]
     pub capture_duration_secs: u64,
+
+    /// Path to a JSONL fixture of news events for offline replay (SS-18).
+    #[arg(long, value_name = "PATH")]
+    pub fixture: Option<String>,
+
+    /// Seed for deterministic quote generation during replay (SS-18).
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
 }
 
 impl AppConfig {
@@ -588,6 +608,12 @@ impl AppConfig {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        // SS-18: a fixture path implies offline replay mode.
+        if let Some(path) = &cli.fixture {
+            self.market_data_mode = MarketDataMode::Replay;
+            self.replay_fixture = Some(PathBuf::from(path));
+        }
+        self.replay_seed = cli.seed;
         self
     }
 
