@@ -413,6 +413,12 @@ mod tests {
             exclusion_reason: None,
             min_price: 10.0,
             min_avg_daily_volume: 5_000_000.0,
+            tick_size: Some(0.01),
+            lot_size: Some(1),
+            instrument_type: crate::model::instrument::InstrumentType::Equity,
+            calendar_id: None,
+            aliases: vec![],
+            corporate_action: crate::model::instrument::CorporateActionState::None,
         }
     }
 

@@ -16,6 +16,13 @@ use std::path::Path;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+use crate::fx::FxRateConfig;
+use crate::model::instrument::{CorporateActionState, InstrumentType};
+use crate::venues::{
+    Currency, EntitlementStatus, LotSize, OrderTypeSupport, SessionKind, TickSize,
+    TimeInForceSupport, VenueMic, VenueSession,
+};
+
 /// Trading mode. **Paper is the only safe default during the POC.**
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -234,10 +241,135 @@ pub struct InstrumentConfig {
     /// Minimum average daily volume in shares. `0.0` means no threshold.
     #[serde(default)]
     pub min_avg_daily_volume: f64,
+    /// Price increment. Part of the venue-agnostic identity model (SS-10).
+    ///
+    /// `None` when the row omits it: [`crate::model::instrument::identity_from_config`]
+    /// rejects such a row rather than defaulting to 0.0, which would silently
+    /// break every rounding computation.
+    #[serde(default)]
+    pub tick_size: Option<f64>,
+    /// Quantity multiple. Part of the venue-agnostic identity model (SS-10).
+    ///
+    /// `None` when the row omits it, rejected the same way as `tick_size`.
+    #[serde(default)]
+    pub lot_size: Option<u32>,
+    /// What kind of instrument this is (SS-10). Defaults to
+    /// [`InstrumentType::Equity`], the only tradable type in this POC.
+    #[serde(default)]
+    pub instrument_type: InstrumentType,
+    /// Calendar identifier for the venue's session calendar (spec §6). Defaults
+    /// to the venue MIC when the row omits it.
+    #[serde(default)]
+    pub calendar_id: Option<String>,
+    /// Other spellings this instrument is quoted under (SS-10).
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Any corporate action in force (SS-10). Recorded, never acted on —
+    /// corporate-action processing is the overnight intelligence epic's job.
+    #[serde(default)]
+    pub corporate_action: CorporateActionState,
 }
 
 fn default_allow() -> bool {
     true
+}
+
+/// One venue profile row from `config/venues.toml`.
+///
+/// The TOML shape of a [`crate::venues::VenueProfile`]. `instrument` is the
+/// column name used on array-of-tables rows so it does not collide with the
+/// top-level `venues` key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenueProfileConfig {
+    /// The venue's MIC.
+    pub mic: String,
+    /// Trading currency used to express notional on this venue.
+    pub currency: String,
+    /// Default tick size for instruments that do not override it.
+    pub default_tick_size: f64,
+    /// Default lot size for instruments that do not override it.
+    pub default_lot_size: u32,
+    /// Trading sessions, in venue-local time.
+    pub sessions: Vec<VenueSessionConfig>,
+    /// Order types the venue accepts.
+    pub order_types: Vec<String>,
+    /// Time-in-force values the venue accepts.
+    pub time_in_force: Vec<String>,
+    /// Smallest order quantity the venue accepts.
+    pub min_order_quantity: u32,
+    /// Market-data entitlement status for this account.
+    #[serde(default)]
+    pub entitlement: EntitlementStatus,
+    /// Calendar identifier.
+    pub calendar_id: String,
+}
+
+/// One session row from `config/venues.toml`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenueSessionConfig {
+    /// Which kind of session this is.
+    pub kind: SessionKind,
+    /// Inclusive start as `"HH:MM"` in venue-local time.
+    pub start_local: String,
+    /// Exclusive end as `"HH:MM"` in venue-local time.
+    pub end_local: String,
+    /// The venue's fixed UTC offset in seconds, east positive.
+    pub offset_secs: i32,
+}
+
+impl VenueSessionConfig {
+    fn parse_clock(raw: &str) -> Option<(u32, u32)> {
+        let (h, m) = raw.trim().split_once(':')?;
+        let h: u32 = h.trim().parse().ok()?;
+        let m: u32 = m.trim().parse().ok()?;
+        Some((h, m))
+    }
+
+    /// Convert to the model type, or explain what is wrong.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigValidationError::InvalidVenueProfile`] naming the first
+    /// field that cannot be parsed.
+    pub fn to_session(&self) -> Result<VenueSession, ConfigValidationError> {
+        let start = Self::parse_clock(&self.start_local).ok_or_else(|| {
+            ConfigValidationError::InvalidVenueProfile {
+                mic: String::new(),
+                reason: format!("session start {:?} is not HH:MM", self.start_local),
+            }
+        })?;
+        let end = Self::parse_clock(&self.end_local).ok_or_else(|| {
+            ConfigValidationError::InvalidVenueProfile {
+                mic: String::new(),
+                reason: format!("session end {:?} is not HH:MM", self.end_local),
+            }
+        })?;
+        let offset = chrono::FixedOffset::east_opt(self.offset_secs).ok_or_else(|| {
+            ConfigValidationError::InvalidVenueProfile {
+                mic: String::new(),
+                reason: format!("offset {} is out of range", self.offset_secs),
+            }
+        })?;
+
+        Ok(VenueSession {
+            kind: self.kind,
+            start_local: start,
+            end_local: end,
+            offset,
+        })
+    }
+}
+
+/// One FX rate row from `config/fx.toml`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FxConfig {
+    /// The currency every notional is normalised into.
+    pub base_currency: String,
+    /// The oldest rate that is still usable, in seconds.
+    pub max_rate_age_secs: u64,
+    /// The rates themselves.
+    #[serde(default)]
+    pub rates: Vec<FxRateConfig>,
 }
 
 /// Top-level application configuration.
@@ -264,6 +396,12 @@ pub struct AppConfig {
     pub news_keywords: Vec<String>,
     #[serde(default)]
     pub instruments: Vec<InstrumentConfig>,
+    /// Venue profiles, from `config/venues.toml` (SS-10).
+    #[serde(default)]
+    pub venues: Vec<VenueProfileConfig>,
+    /// FX configuration, from `config/fx.toml` (SS-10).
+    #[serde(default)]
+    pub fx: Option<FxConfig>,
 }
 
 fn default_config_version() -> String {
@@ -308,10 +446,10 @@ impl Default for AppConfig {
                 .map(|s| InstrumentConfig {
                     symbol: (*s).to_string(),
                     name: format!("{s} (auto-generated)"),
-                    exchange: "NASDAQ".into(),
+                    exchange: "XNAS".into(),
                     currency: "USD".into(),
                     isin: None,
-                    // No `as_of`: the built-in fallback is not a audited
+                    // No `as_of`: the built-in fallback is not an audited
                     // selection, so every row is fail-closed until a real
                     // `config/instruments.toml` is shipped (SS-8, spec §6).
                     source: Some("default-universe".into()),
@@ -320,8 +458,19 @@ impl Default for AppConfig {
                     exclusion_reason: None,
                     min_price: 0.0,
                     min_avg_daily_volume: 0.0,
+                    // No tick or lot either: the built-in fallback is reference
+                    // data that the identity model (SS-10) rejects rather than
+                    // rounding against a zero.
+                    tick_size: None,
+                    lot_size: None,
+                    instrument_type: InstrumentType::Equity,
+                    calendar_id: None,
+                    aliases: vec![],
+                    corporate_action: CorporateActionState::None,
                 })
                 .collect(),
+            venues: Vec::new(),
+            fx: None,
         }
     }
 }
@@ -369,7 +518,7 @@ pub struct CliConfig {
     #[arg(
         long,
         value_delimiter = ',',
-        default_value = "config/strategy.toml,config/risk.toml,config/instruments.toml"
+        default_value = "config/strategy.toml,config/risk.toml,config/instruments.toml,config/venues.toml,config/fx.toml"
     )]
     pub config: Vec<String>,
 
@@ -495,7 +644,142 @@ impl AppConfig {
             });
         }
 
+        // 5. Venue profiles must parse and validate. A malformed profile is a
+        // hard stop: instruments would otherwise resolve against venue rules
+        // that were never checked (SS-10).
+        self.venue_registry()?;
+
         Ok(())
+    }
+
+    /// Build the venue registry from `config/venues.toml` (SS-10).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigValidationError::InvalidVenueProfile`] when a row cannot
+    /// be parsed or fails [`crate::venues::VenueProfile::validate`].
+    pub fn venue_registry(&self) -> Result<crate::venues::VenueRegistry, ConfigValidationError> {
+        let mut profiles = Vec::with_capacity(self.venues.len());
+        for row in &self.venues {
+            profiles.push(self.venue_profile(row)?);
+        }
+        let registry = crate::venues::VenueRegistry::build(&profiles);
+
+        // A profile that failed validation is a config bug the operator must
+        // fix. Dropping it silently would make that venue's instruments
+        // unresolvable — fail-closed, but invisibly so (SS-10).
+        if let Some(rejected) = registry.rejected().first() {
+            return Err(ConfigValidationError::InvalidVenueProfile {
+                mic: rejected.mic.clone(),
+                reason: rejected.reason.clone(),
+            });
+        }
+        Ok(registry)
+    }
+
+    fn venue_profile(
+        &self,
+        row: &VenueProfileConfig,
+    ) -> Result<crate::venues::VenueProfile, ConfigValidationError> {
+        let mic = row.mic.trim().to_ascii_uppercase();
+        let invalid = |reason: String| ConfigValidationError::InvalidVenueProfile {
+            mic: mic.clone(),
+            reason,
+        };
+
+        let currency =
+            Currency::parse(&row.currency).map_err(|err| invalid(format!("currency: {err}")))?;
+        let default_tick_size = TickSize::parse(row.default_tick_size)
+            .map_err(|err| invalid(format!("tick size: {err}")))?;
+        let default_lot_size = LotSize::parse(row.default_lot_size)
+            .map_err(|err| invalid(format!("lot size: {err}")))?;
+        let min_order_quantity = LotSize::parse(row.min_order_quantity)
+            .map_err(|err| invalid(format!("minimum order quantity: {err}")))?;
+
+        let sessions = row
+            .sessions
+            .iter()
+            .map(|session| session.to_session())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| invalid(format!("session: {err}")))?;
+
+        let order_types = row
+            .order_types
+            .iter()
+            .map(|name| {
+                parse_order_type(name).ok_or_else(|| invalid(format!("order type: {name}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let time_in_force = row
+            .time_in_force
+            .iter()
+            .map(|name| {
+                parse_time_in_force(name).ok_or_else(|| invalid(format!("time in force: {name}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let venue_mic = VenueMic::parse(&mic).map_err(|err| invalid(format!("MIC: {err}")))?;
+
+        Ok(crate::venues::VenueProfile {
+            mic: venue_mic,
+            currency,
+            default_tick_size,
+            default_lot_size,
+            sessions,
+            order_types,
+            time_in_force,
+            min_order_quantity,
+            entitlement: row.entitlement,
+            calendar_id: row.calendar_id.trim().to_string(),
+        })
+    }
+
+    /// Build the FX cache from `config/fx.toml` (SS-10).
+    ///
+    /// Returns the cache and how many rate rows were rejected. A rejected row
+    /// is not stored, so its currency fails closed on conversion.
+    #[must_use]
+    pub fn fx_cache(&self) -> (crate::fx::FxRateCache, crate::fx::FxCoverage) {
+        let Some(fx) = &self.fx else {
+            return (
+                crate::fx::FxRateCache::new(
+                    Currency::parse("DKK").expect("DKK is a valid currency"),
+                    std::time::Duration::from_secs(3_600),
+                    Vec::new(),
+                )
+                .expect("an empty FX cache is always constructible"),
+                crate::fx::FxCoverage::default(),
+            );
+        };
+
+        let base = Currency::parse(&fx.base_currency)
+            .unwrap_or_else(|_| Currency::parse("DKK").expect("DKK is a valid currency"));
+        let max_age = std::time::Duration::from_secs(fx.max_rate_age_secs);
+        crate::fx::build_from_config(base, max_age, &fx.rates)
+    }
+}
+
+/// Parse an order-type name from config.
+fn parse_order_type(raw: &str) -> Option<OrderTypeSupport> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "MARKET" => Some(OrderTypeSupport::Market),
+        "LIMIT" => Some(OrderTypeSupport::Limit),
+        "STOP" => Some(OrderTypeSupport::Stop),
+        "STOP_LIMIT" | "STOPLIMIT" => Some(OrderTypeSupport::StopLimit),
+        _ => None,
+    }
+}
+
+/// Parse a time-in-force name from config.
+fn parse_time_in_force(raw: &str) -> Option<TimeInForceSupport> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "DAY" => Some(TimeInForceSupport::Day),
+        "GTC" => Some(TimeInForceSupport::Gtc),
+        "GTD" => Some(TimeInForceSupport::Gtd),
+        "IOC" => Some(TimeInForceSupport::Ioc),
+        "FOK" => Some(TimeInForceSupport::Fok),
+        _ => None,
     }
 }
 
@@ -511,6 +795,9 @@ pub enum ConfigValidationError {
     EmptyInstrumentsList,
     #[error("invalid risk limit for '{field}': must be positive")]
     InvalidRiskLimit { field: String },
+    /// A venue profile row could not be parsed or validated (SS-10).
+    #[error("invalid venue profile for '{mic}': {reason}")]
+    InvalidVenueProfile { mic: String, reason: String },
     /// The universe could not be built (SS-8).
     #[error(transparent)]
     Universe(#[from] crate::universe::AllowlistError),
@@ -594,6 +881,12 @@ mod tests {
             exclusion_reason: None,
             min_price: 10.0,
             min_avg_daily_volume: 5_000_000.0,
+            tick_size: Some(0.01),
+            lot_size: Some(1),
+            instrument_type: crate::model::instrument::InstrumentType::Equity,
+            calendar_id: None,
+            aliases: vec![],
+            corporate_action: crate::model::instrument::CorporateActionState::None,
         }
     }
 

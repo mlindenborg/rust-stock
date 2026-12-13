@@ -17,8 +17,10 @@
 //!
 //! | Module | Responsibility |
 //! |---|---|
-//! | [`model`] | Domain types: event, quote, decision, order, position, symbol |
+//! | [`model`] | Domain types: event, quote, decision, order, position, symbol, instrument identity |
 //! | [`feeds`] | News and market-data capture, plus the reconnect policy |
+//! | [`venues`] | Venue profiles: MIC, sessions, tick and lot-size rules (SS-10) |
+//! | [`fx`] | FX rates into the base currency, with staleness (SS-10) |
 //! | [`cache`] | Instrument reference data and precomputed feature snapshots |
 //! | [`strategy`] | Symbol resolution, event qualification, deterministic evaluation |
 //! | [`risk`] | Hard sizing limits, pre-trade market checks, circuit breaker |
@@ -40,6 +42,8 @@ pub mod config;
 pub mod engine;
 pub mod execution;
 pub mod feeds;
+/// FX conversion into the base currency, with rate staleness (SS-10).
+pub mod fx;
 pub mod model;
 pub mod persistence;
 pub mod positions;
@@ -48,6 +52,8 @@ pub mod strategy;
 pub mod telemetry;
 /// Allowlist lookup — allowed / excluded / unknown (SS-8).
 pub mod universe;
+/// Venue profiles: MIC, sessions, tick and lot-size rules (SS-10).
+pub mod venues;
 
 pub use config::{AppConfig, CliConfig, ConfigValidationError, TradingMode};
 pub use engine::Engine;
