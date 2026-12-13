@@ -47,7 +47,7 @@ pub mod risk;
 pub mod strategy;
 pub mod telemetry;
 
-pub use config::{AppConfig, CliConfig, TradingMode};
+pub use config::{AppConfig, CliConfig, ConfigValidationError, TradingMode};
 pub use engine::Engine;
 pub use execution::{Broker, PaperBroker};
 pub use feeds::market_data::{HttpQuoteFeed, MarketDataFeed, MarketDataOptions};
