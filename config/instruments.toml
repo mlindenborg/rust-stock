@@ -1,47 +1,81 @@
 # Tradable universe (spec §11).
 #
-# Feeds src/cache/instrument_cache.rs. A symbol absent from this list is unknown
-# to the engine: news mentioning it is dropped with a UNKNOWN_SYMBOL reason code
-# rather than traded.
+# Feeds src/universe/mod.rs (the allowlist) and src/cache/instrument_cache.rs
+# (reference data). A symbol absent from this list is unknown to the engine:
+# news mentioning it is dropped with a UNKNOWN_SYMBOL reason code rather than
+# traded.
+#
+# ## Selection criteria (documented, manual — SS-8)
+#
+# Starting POC universe: the seven tickers the engine's `Symbol` model is
+# registered for (`crate::model::KNOWN_SYMBOLS`), so every row resolves to a
+# tradable instrument rather than failing closed. Each row carries provenance.
+#
+# This is the starting set the addendum §3.1 describes (50-100 liquid,
+# supported symbols) and is deliberately narrow: widening it waits for a
+# net-positive replay result on this set. The EU liquid universe placeholder is
+# `config/universe_placeholder_eu.toml`.
+#
+# ## Provenance is mandatory (AC3)
+#
+# Every row carries `source` and `as_of`. A row without them is fail-closed by
+# `universe::Allowlist` — not tradable — so adding an instrument means adding
+# its provenance in the same change. Pre-trade screening thresholds
+# (`min_price`, `min_avg_daily_volume`) are read by the risk layer when the
+# screening story lands.
 
 [[instruments]]
 symbol = "AAPL"
 name = "Apple Inc."
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
 symbol = "MSFT"
 name = "Microsoft Corporation"
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
 symbol = "GOOGL"
 name = "Alphabet Inc."
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
 symbol = "AMZN"
 name = "Amazon.com Inc."
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
 symbol = "TSLA"
 name = "Tesla, Inc."
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
 symbol = "NVDA"
 name = "NVIDIA Corporation"
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
 symbol = "META"
 name = "Meta Platforms, Inc."
-exchange = "NASDAQ"
+exchange = "XNAS"
 currency = "USD"
+source = "initial-poc-universe"
+as_of = "2026-12-13T00:00:00Z"

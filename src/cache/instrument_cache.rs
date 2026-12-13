@@ -104,6 +104,13 @@ mod tests {
             name: format!("{symbol} Inc."),
             exchange: "NASDAQ".into(),
             currency: "USD".into(),
+            isin: None,
+            source: Some("test".into()),
+            as_of: Some("2026-01-05T00:00:00Z".into()),
+            allow: true,
+            exclusion_reason: None,
+            min_price: 0.0,
+            min_avg_daily_volume: 0.0,
         }
     }
 
