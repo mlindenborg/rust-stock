@@ -557,6 +557,11 @@ pub struct CliConfig {
     /// Seed for deterministic quote generation during replay (SS-18).
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+
+    /// Run the seeded demo scenario once and print a session report, then exit.
+    /// No network, no broker, no capital (SS-20).
+    #[arg(long, default_value_t = false)]
+    pub sim: bool,
 }
 
 impl AppConfig {

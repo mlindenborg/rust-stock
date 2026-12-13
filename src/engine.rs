@@ -193,6 +193,22 @@ impl Engine {
         &self.universe
     }
 
+    /// Positions this engine holds, keyed by symbol.
+    ///
+    /// A position's `avg_entry_price` is the price the *venue* reported it
+    /// filled at (SS-19), which is why this is what a session report shows as
+    /// the fill rather than a recomputed one.
+    #[must_use]
+    pub fn position_tracker(&self) -> &PositionTracker {
+        &self.positions
+    }
+
+    /// Every audited record so far: decisions, orders and latency samples.
+    #[must_use]
+    pub fn audit_records(&self) -> Vec<crate::persistence::AuditRecord> {
+        self.audit.records()
+    }
+
     /// Which venue this engine submits to.
     ///
     /// The observable half of SS-19 AC1: the trading code is identical between
@@ -212,6 +228,18 @@ impl Engine {
     #[must_use]
     pub fn latency_snapshot(&self) -> (Option<u64>, Option<u64>) {
         (self.latency.p50_us(), self.latency.p95_us())
+    }
+
+    /// The full spec §9 latency set for a session report: p50/p95/p99 plus the
+    /// sample count, so a report can say how much evidence is behind a number.
+    #[must_use]
+    pub fn latency_percentiles(&self) -> (Option<u64>, Option<u64>, Option<u64>, usize) {
+        (
+            self.latency.p50_us(),
+            self.latency.p95_us(),
+            self.latency.p99_us(),
+            self.latency.len(),
+        )
     }
 
     /// Number of open positions.
@@ -242,7 +270,7 @@ impl Engine {
     /// Returns [`EngineError::FeedConnect`] when either feed refuses the
     /// connection. Everything after that is logged and the loop keeps running.
     pub async fn run(
-        mut self,
+        &mut self,
         news_feed: Arc<dyn NewsFeed>,
         quote_feed: Arc<dyn MarketDataFeed>,
     ) -> Result<(), EngineError> {
