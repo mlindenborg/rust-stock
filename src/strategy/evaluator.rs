@@ -34,6 +34,8 @@ impl Default for EvaluatorThresholds {
 pub struct Evaluator {
     filter: EventFilter,
     thresholds: EvaluatorThresholds,
+    /// Configuration version (git describe --tags --dirty) for decision audit trail.
+    config_version: String,
 }
 
 impl Evaluator {
@@ -42,7 +44,16 @@ impl Evaluator {
         Self {
             filter: EventFilter::default(),
             thresholds: EvaluatorThresholds::default(),
+            config_version: option_env!("POC_CONFIG_VERSION")
+                .unwrap_or("dev")
+                .to_string(),
         }
+    }
+
+    #[must_use]
+    pub fn with_config_version(mut self, version: String) -> Self {
+        self.config_version = version;
+        self
     }
 
     #[must_use]
@@ -87,6 +98,7 @@ impl Evaluator {
             };
             return RuleDecision::NoBuy {
                 reason: code.with_detail(detail),
+                config_version: self.config_version.clone(),
             };
         }
 
@@ -96,6 +108,7 @@ impl Evaluator {
                     "holding {} shares of {}; max 1 position per symbol in POC",
                     pos.quantity, pos.symbol
                 )),
+                config_version: self.config_version.clone(),
             };
         }
 
@@ -106,6 +119,7 @@ impl Evaluator {
                 reason: ReasonCode::PriceSpike.with_detail(format!(
                     "ask already {move_pct:.2}% above previous close; skipping to avoid chase"
                 )),
+                config_version: self.config_version.clone(),
             };
         }
 
@@ -116,6 +130,7 @@ impl Evaluator {
                 "sentiment {} {:.4} on {} for {}",
                 news.sentiment, news.sentiment_score, news.category, news.symbol
             )),
+            config_version: self.config_version.clone(),
         }
     }
 }

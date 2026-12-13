@@ -4,6 +4,12 @@
 //! `config/instruments.toml`, then overlaid with `POC_`-prefixed environment
 //! variables. Secrets come from the environment only: nothing in these files or
 //! in the repository may hold an API key (spec §4, §10).
+//!
+//! ## Config versioning
+//!
+//! Every `AppConfig` carries a `config_version` (git describe --tags --dirty
+//! at build time). This version is recorded on every `Decision` and `Order`
+//! so that replay can reproduce the exact configuration that produced a result.
 
 use std::path::Path;
 
@@ -195,6 +201,10 @@ pub struct InstrumentConfig {
 /// Top-level application configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Configuration version (git describe --tags --dirty at build time).
+    /// Recorded on every Decision and Order for reproducibility.
+    #[serde(default = "default_config_version")]
+    pub config_version: String,
     pub trading_mode: TradingMode,
     #[serde(default)]
     pub enable_virtual_exchange: bool,
@@ -214,10 +224,19 @@ pub struct AppConfig {
     pub instruments: Vec<InstrumentConfig>,
 }
 
+fn default_config_version() -> String {
+    // At build time, this could be set via build.rs or env var.
+    // For now, use a placeholder that gets replaced by build script.
+    option_env!("POC_CONFIG_VERSION")
+        .unwrap_or("dev")
+        .to_string()
+}
+
 impl Default for AppConfig {
     /// Built-in defaults, used when the `config/` files are absent.
     fn default() -> Self {
         Self {
+            config_version: default_config_version(),
             trading_mode: TradingMode::Paper,
             enable_virtual_exchange: false,
             market_data_mode: MarketDataMode::Live,
@@ -325,14 +344,19 @@ impl AppConfig {
                 config::File::with_name(path.as_ref().to_string_lossy().as_ref()).required(false),
             );
         }
-        builder
+        let cfg = builder
             .add_source(
                 config::Environment::with_prefix("POC")
                     .separator("__")
                     .try_parsing(true),
             )
             .build()?
-            .try_deserialize()
+            .try_deserialize::<Self>()?;
+
+        // Validate after loading (fail-closed, secrets from env only)
+        cfg.validate()
+            .map_err(|e| config::ConfigError::Message(e.to_string()))?;
+        Ok(cfg)
     }
 
     /// Merge CLI overrides into a loaded config.
@@ -359,6 +383,75 @@ impl AppConfig {
     pub const fn uses_virtual_exchange(&self) -> bool {
         self.enable_virtual_exchange
     }
+
+    /// Validate configuration after loading (fail-closed).
+    ///
+    /// Checks:
+    /// 1. Paper is the default trading mode (fail-closed).
+    /// 2. Live mode requires explicit arming via `POC_ARM_LIVE`.
+    /// 3. Secrets (api_key) must come from environment variables, not config files.
+    /// 4. Required config sections are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error if validation fails.
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        // 1. Paper is the only safe default (fail-closed)
+        if self.trading_mode == TradingMode::Live && !live_arming_present() {
+            return Err(ConfigValidationError::LiveRequiresArming);
+        }
+
+        // 2. Secrets must come from environment, not config files.
+        // The config crate with try_parsing(true) will parse `api_key = ""` as empty string.
+        // We check that api_key is not set in the config file (empty string means it was explicitly set to empty).
+        if let Some(news_key) = &self.feeds.news.api_key
+            && !news_key.is_empty()
+        {
+            return Err(ConfigValidationError::SecretInConfigFile {
+                field: "feeds.news.api_key".to_string(),
+            });
+        }
+        if let Some(quote_key) = &self.feeds.quotes.api_key
+            && !quote_key.is_empty()
+        {
+            return Err(ConfigValidationError::SecretInConfigFile {
+                field: "feeds.quotes.api_key".to_string(),
+            });
+        }
+
+        // 3. Instruments list must not be empty
+        if self.instruments.is_empty() {
+            return Err(ConfigValidationError::EmptyInstrumentsList);
+        }
+
+        // 4. Risk limits must be positive
+        if self.risk.max_positions == 0 {
+            return Err(ConfigValidationError::InvalidRiskLimit {
+                field: "risk.max_positions".to_string(),
+            });
+        }
+        if self.risk.max_shares == 0 {
+            return Err(ConfigValidationError::InvalidRiskLimit {
+                field: "risk.max_shares".to_string(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigValidationError {
+    #[error("live trading mode requires POC_ARM_LIVE=1 in the same shell (spec §10)")]
+    LiveRequiresArming,
+    #[error(
+        "secret '{field}' must be set via environment variable (POC_...), not in config file (spec §4)"
+    )]
+    SecretInConfigFile { field: String },
+    #[error("instruments list cannot be empty (spec §11)")]
+    EmptyInstrumentsList,
+    #[error("invalid risk limit for '{field}': must be positive")]
+    InvalidRiskLimit { field: String },
 }
 
 fn default_news_polling_interval_ms() -> u64 {
