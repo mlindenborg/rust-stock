@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::cache::InstrumentCache;
 use crate::clock::Mono;
 use crate::config::AppConfig;
-use crate::execution::{OrderManager, PaperBroker};
+use crate::execution::{Broker, OrderManager, PaperBroker, VirtualExchange};
 use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
@@ -82,7 +82,10 @@ pub struct Engine {
     /// Count of audit writes that failed. Tracked, not fatal: a broken audit
     /// trail must never take the trading loop down with it.
     audit_failures: u64,
-    broker: PaperBroker,
+    /// The venue this engine submits to. A trait object selected by config, so
+    /// the trading code is identical between paper, the virtual exchange
+    /// (SS-19) and later a real adapter (SS-19 AC1).
+    broker: std::sync::Arc<dyn Broker>,
 }
 
 impl Engine {
@@ -103,6 +106,9 @@ impl Engine {
                 Allowlist::empty()
             }
         };
+        // Selected before `config` moves into the struct, so there is exactly
+        // one owner of it.
+        let broker = Self::select_broker(&config);
 
         let evaluator = Evaluator::new();
         let limits = RiskLimits::from_config(&config.risk);
@@ -137,8 +143,36 @@ impl Engine {
             metrics: MetricRegistry::new(),
             audit: Arc::new(InMemoryAuditWriter::new()),
             audit_failures: 0,
-            broker: PaperBroker::new("paper"),
+            broker,
         }
+    }
+
+    /// Pick the venue the config asks for.
+    ///
+    /// The one place that knows which brokers exist. `enable_virtual_exchange`
+    /// selects the deterministic simulator (SS-19); anything else is paper,
+    /// which is also what a malformed simulator config falls back to — a broken
+    /// stress-test setup must not silently become a different venue.
+    fn select_broker(config: &AppConfig) -> std::sync::Arc<dyn Broker> {
+        if !config.uses_virtual_exchange() {
+            return std::sync::Arc::new(PaperBroker::new("paper"));
+        }
+
+        let sim_config = config.virtual_exchange.clone();
+        if let Err(reason) = sim_config.validate() {
+            tracing::error!(
+                %reason,
+                "invalid virtual-exchange config; falling back to paper"
+            );
+            return std::sync::Arc::new(PaperBroker::new("paper"));
+        }
+
+        tracing::info!(
+            seed = sim_config.seed,
+            reaction_pct = sim_config.reaction_pct,
+            "virtual exchange simulator enabled: orders are simulated, not sent"
+        );
+        std::sync::Arc::new(VirtualExchange::new(sim_config))
     }
 
     /// The configuration this engine was built with.
@@ -157,6 +191,15 @@ impl Engine {
     #[must_use]
     pub fn universe(&self) -> &Allowlist {
         &self.universe
+    }
+
+    /// Which venue this engine submits to.
+    ///
+    /// The observable half of SS-19 AC1: the trading code is identical between
+    /// paper and the simulator, so the only thing that differs is this name.
+    #[must_use]
+    pub fn broker_name(&self) -> &str {
+        self.broker.name()
     }
 
     /// Audit sink, so callers and tests can inspect what would have been written.
@@ -442,21 +485,47 @@ impl Engine {
             return false;
         }
 
-        let mut manager = OrderManager::new(self.broker.clone());
+        let mut manager = OrderManager::new(std::sync::Arc::clone(&self.broker));
         match manager.submit(order.clone()).await {
             Ok(ack) if ack.accepted => {
                 self.breaker.record(true);
-                let fill = self.broker.fill_price(&order, reference_price);
+                // Use what the venue actually reported rather than recomputing
+                // it: a partial fill means fewer shares at a price only the
+                // venue knows. That is what keeps this path identical between
+                // paper and the simulator (SS-19 AC1).
+                let Some(fill) = ack.fill_price else {
+                    // Accepted but not filled: a limit still resting. Nothing to
+                    // open, and not a failure.
+                    tracing::info!(
+                        symbol = %event.symbol,
+                        "order accepted and resting (no fill yet)"
+                    );
+                    return false;
+                };
+                let filled = if ack.filled_quantity > 0 {
+                    ack.filled_quantity
+                } else {
+                    quantity
+                };
+                if filled != quantity {
+                    tracing::info!(
+                        symbol = %event.symbol,
+                        requested = quantity,
+                        filled,
+                        "partial fill"
+                    );
+                }
                 tracing::info!(
                     symbol = %event.symbol,
-                    quantity,
+                    quantity = filled,
                     fill_price = fill,
-                    "paper order filled"
+                    venue = self.broker.name(),
+                    "order filled"
                 );
                 let position = self.positions.open(Position {
                     symbol: event.symbol,
                     side: OrderSide::Buy,
-                    quantity,
+                    quantity: filled,
                     avg_entry_price: fill,
                     entry_time: Utc::now(),
                     triggered_by: event.id.to_string(),

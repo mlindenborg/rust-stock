@@ -116,11 +116,23 @@ impl Order {
 }
 
 /// Acknowledgement returned by a broker after submission.
+///
+/// `filled_quantity` and `fill_price` carry the *actual* fill, which is what
+/// lets paper and the virtual exchange (SS-19) share one code path: a partial
+/// fill or a resting limit is a legitimate outcome the caller must account for,
+/// not a special case it needs to know which broker produced it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderAck {
     pub order_id: Uuid,
     pub broker_order_id: Option<String>,
     pub accepted: bool,
+    /// How many shares actually filled. `0` with `accepted` means the order was
+    /// taken but did not fill yet (a resting limit).
+    #[serde(default)]
+    pub filled_quantity: u32,
+    /// The price the filled shares traded at, when there was a fill.
+    #[serde(default)]
+    pub fill_price: Option<f64>,
     pub message: String,
 }
 

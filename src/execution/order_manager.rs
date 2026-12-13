@@ -13,7 +13,11 @@ use crate::model::{Order, OrderAck, OrderStatus};
 use super::broker::{Broker, BrokerError};
 
 /// Tracks orders and mediates every submission.
-pub struct OrderManager<B: Broker> {
+///
+/// Generic over anything that can submit to a venue. In practice `B` is
+/// `Arc<dyn Broker>`: the engine holds one trait object rather than knowing
+/// which venue it picked (SS-19 AC1).
+pub struct OrderManager<B> {
     broker: B,
     in_flight: HashMap<Uuid, Order>,
 }

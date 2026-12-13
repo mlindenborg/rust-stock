@@ -24,9 +24,55 @@ pub trait Broker: Send + Sync {
     /// Cancel an order that has not fully filled.
     async fn cancel_order(&self, order_id: Uuid) -> Result<(), BrokerError>;
 
+    /// The price at which this venue would fill `order`, given the reference
+    /// price the engine last saw.
+    ///
+    /// Part of the trait so the engine never needs the concrete broker type:
+    /// paper, the virtual exchange (SS-19) and later a real adapter each answer
+    /// it their own way through one call site (SS-19 AC1).
+    fn fill_price(&self, order: &Order, reference_price: f64) -> f64;
+
     /// Whether the venue is accepting orders at all.
     async fn is_available(&self) -> bool {
         true
+    }
+}
+
+/// The limit price of an order, or zero for a market order.
+///
+/// Paper fills at the limit price when there is one, and otherwise needs a
+/// reference price the caller supplies; this helper only extracts the limit.
+fn limit_or_zero(order: &Order) -> f64 {
+    match order.r#type {
+        OrderType::Market => 0.0,
+        OrderType::Limit { limit_price } => limit_price,
+    }
+}
+
+/// An `Arc<dyn Broker>` is itself something you can submit to.
+///
+/// This is what lets the engine hold one venue chosen at runtime instead of
+/// being generic over every broker it might construct (SS-19 AC1).
+#[async_trait::async_trait]
+impl Broker for std::sync::Arc<dyn Broker> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn fill_price(&self, order: &Order, reference_price: f64) -> f64 {
+        (**self).fill_price(order, reference_price)
+    }
+
+    async fn submit_order(&self, order: &Order) -> Result<OrderAck, BrokerError> {
+        (**self).submit_order(order).await
+    }
+
+    async fn cancel_order(&self, order_id: Uuid) -> Result<(), BrokerError> {
+        (**self).cancel_order(order_id).await
+    }
+
+    async fn is_available(&self) -> bool {
+        (**self).is_available().await
     }
 }
 
@@ -106,6 +152,14 @@ impl Broker for PaperBroker {
         &self.name
     }
 
+    fn fill_price(&self, order: &Order, reference_price: f64) -> f64 {
+        let base = match order.r#type {
+            OrderType::Market => reference_price,
+            OrderType::Limit { limit_price } => limit_price,
+        };
+        base + (base * self.slippage_bps / 10_000.0)
+    }
+
     async fn submit_order(&self, order: &Order) -> Result<OrderAck, BrokerError> {
         // A replay after a reconnect reaches this check, not the strategy.
         let is_duplicate = self
@@ -119,11 +173,25 @@ impl Broker for PaperBroker {
                 order_id: order.id,
                 broker_order_id: None,
                 accepted: false,
+                filled_quantity: 0,
+                fill_price: None,
                 message: format!("duplicate submission of {} ignored", order.id),
             });
         }
 
         let accepted = order.quantity > 0;
+        // Paper fills synchronously and in full, so the ack carries the whole
+        // fill. The virtual exchange (SS-19) fills partially or not at all and
+        // reports exactly the same fields, which is what lets the engine treat
+        // both through one path.
+        let (filled_quantity, fill_price) = if accepted {
+            (
+                order.quantity,
+                Some(self.fill_price(order, limit_or_zero(order))),
+            )
+        } else {
+            (0, None)
+        };
         let message = if accepted {
             format!("paper fill for {} on {}", order.symbol, self.name)
         } else {
@@ -136,6 +204,8 @@ impl Broker for PaperBroker {
             order_id: order.id,
             broker_order_id: None,
             accepted,
+            filled_quantity,
+            fill_price,
             message,
         })
     }

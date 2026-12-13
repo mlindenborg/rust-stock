@@ -16,6 +16,7 @@ use std::path::Path;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+use crate::execution::VirtualExchangeConfig;
 use crate::fx::FxRateConfig;
 use crate::model::instrument::{CorporateActionState, InstrumentType};
 use crate::venues::{
@@ -400,6 +401,10 @@ pub struct AppConfig {
     /// FX configuration, from `config/fx.toml` (SS-10).
     #[serde(default)]
     pub fx: Option<FxConfig>,
+    /// Virtual exchange configuration, from `config/strategy.toml`'s
+    /// `[profiles.virtual_exchange]` (SS-19).
+    #[serde(default)]
+    pub virtual_exchange: VirtualExchangeConfig,
 }
 
 fn default_config_version() -> String {
@@ -469,6 +474,7 @@ impl Default for AppConfig {
                 .collect(),
             venues: Vec::new(),
             fx: None,
+            virtual_exchange: VirtualExchangeConfig::default(),
         }
     }
 }

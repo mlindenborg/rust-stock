@@ -57,7 +57,7 @@ pub mod venues;
 
 pub use config::{AppConfig, CliConfig, ConfigValidationError, TradingMode};
 pub use engine::Engine;
-pub use execution::{Broker, PaperBroker};
+pub use execution::{Broker, PaperBroker, VirtualExchange, VirtualExchangeConfig};
 pub use feeds::market_data::{HttpQuoteFeed, MarketDataFeed, MarketDataOptions};
 pub use feeds::news::{HttpPollFeed, NewsFeed, NewsFeedOptions};
 pub use model::{
