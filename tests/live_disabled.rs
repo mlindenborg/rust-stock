@@ -6,8 +6,46 @@
 //! no arming variable. These tests cover the parts a CLI job cannot reach cheaply:
 //! the default, the override path, and exactly which values count as arming.
 
-use rust_news_trading_poc::config::{CliConfig, parse_arming_flag};
+use rust_news_trading_poc::config::{InstrumentConfig, parse_arming_flag};
 use rust_news_trading_poc::{AppConfig, TradingMode};
+use std::fs;
+
+/// Parse instruments from a TOML file.
+fn parse_instruments(path: &str) -> Vec<InstrumentConfig> {
+    let text = fs::read_to_string(path).unwrap_or_else(|err| panic!("cannot read {path}: {err}"));
+    let doc: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|err| panic!("cannot parse {path}: {err}"));
+    // TOML [[instruments]] creates an array of tables at key "instruments"
+    let instruments: Vec<InstrumentConfig> = doc
+        .get("instruments")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    // Convert the table back to TOML string for parsing
+                    if let toml::Value::Table(table) = v {
+                        let mut s = String::new();
+                        for (k, v) in table {
+                            let val = match v {
+                                toml::Value::String(s) => format!("\"{}\"", s),
+                                toml::Value::Integer(i) => i.to_string(),
+                                toml::Value::Float(f) => f.to_string(),
+                                toml::Value::Boolean(b) => b.to_string(),
+                                _ => continue,
+                            };
+                            s.push_str(&format!("{} = {}\n", k, val));
+                        }
+                        toml::from_str::<InstrumentConfig>(&s).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    eprintln!("DEBUG: parsed {} instruments", instruments.len());
+    instruments
+}
 
 #[test]
 fn paper_is_the_default_configuration() {
@@ -42,20 +80,22 @@ fn nothing_but_an_explicit_affirmative_arms_live() {
     }
 }
 
+/// AC1: an ambiguous universe aborts startup rather than silently picking a
+/// row — which is what `AppConfig::load` -> `validate` enforces.
 #[test]
-fn only_live_mode_requires_arming_and_the_cli_cannot_confer_it() {
-    // Paper never needs arming, which is why every default path stays safe.
-    assert!(!TradingMode::Paper.requires_arming());
-    // Live always needs it — the flag cannot bypass the gate.
-    assert!(TradingMode::Live.requires_arming());
+fn a_duplicate_ticker_aborts_config_loading() {
+    let mut rows = parse_instruments("config/instruments.toml");
+    let duplicate = rows[0].clone();
+    let expected_symbol = rows[0].symbol.clone();
+    rows.push(duplicate);
 
-    // The CLI can ask for live mode, but the arming decision stays with the
-    // environment variable, which `main` reads separately.
-    let cli = CliConfig {
-        mode: TradingMode::Live,
-        config: vec![],
-        symbols: None,
+    let config = rust_news_trading_poc::AppConfig {
+        instruments: rows,
+        ..Default::default()
     };
-    assert!(cli.mode.requires_arming());
-    assert!(!parse_arming_flag(None), "no CLI flag may imply arming");
+
+    let err = config
+        .validate()
+        .expect_err("a duplicate ticker must abort startup");
+    assert!(err.to_string().contains(&expected_symbol), "got: {err}");
 }

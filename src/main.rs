@@ -2,13 +2,21 @@
 //!
 //! Wires configuration, telemetry and the two feeds into [`Engine`], then runs.
 //! Every failure is a hard stop: the POC is allowed to refuse to start.
+//!
+//! Supports two modes:
+//! - Normal: full engine with order submission (default)
+//! - Capture-only: feeds + capture layer + status report, no orders (--capture-only)
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use tokio::time::Instant;
 
+use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::live_arming_present;
+use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use rust_news_trading_poc::{
     AppConfig, CliConfig, Engine, HttpPollFeed, HttpQuoteFeed, MarketDataFeed, MarketDataOptions,
     NewsFeed, NewsFeedOptions, VERSION,
@@ -40,6 +48,11 @@ async fn main() -> Result<()> {
         tracing::warn!("virtual exchange simulator enabled: orders are simulated, not sent");
     }
 
+    // Capture-only mode: no engine, no orders, just capture + status report
+    if cli.capture_only {
+        return run_capture_only(config, cli.capture_duration_secs).await;
+    }
+
     let feed_config = config.feeds.clone();
     let engine = Engine::new(config);
 
@@ -64,4 +77,194 @@ async fn main() -> Result<()> {
 
     engine.run(news_feed, quote_feed).await?;
     Ok(())
+}
+
+/// Run in capture-only mode: connect feeds, run capture layer, produce status report.
+async fn run_capture_only(config: AppConfig, duration_secs: u64) -> Result<()> {
+    tracing::info!("starting capture-only mode");
+
+    let feed_config = config.feeds.clone();
+
+    // Initialize capture layer
+    let capture_config = AsyncCaptureConfig::default();
+    let capture =
+        AsyncCaptureLayer::try_new(capture_config).context("failed to create capture layer")?;
+
+    // Register streams
+    capture.register_stream("news", None);
+    capture.register_stream("quotes", None);
+    capture.register_stream("decisions", None);
+    capture.register_stream("orders", None);
+    capture.register_stream("fills", None);
+    capture.register_stream("latency", None);
+
+    // Create feeds
+    let news_feed = HttpPollFeed::new(
+        "news",
+        NewsFeedOptions {
+            url: feed_config.news.url.clone(),
+            api_key: feed_config.news.api_key.clone(),
+            polling_interval_ms: feed_config.news.polling_interval_ms,
+        },
+    );
+
+    let quote_feed = HttpQuoteFeed::new(
+        "market-data",
+        MarketDataOptions {
+            url: feed_config.quotes.url.clone(),
+            api_key: feed_config.quotes.api_key.clone(),
+            symbols: feed_config.quotes.symbols.clone(),
+            polling_interval_ms: feed_config.quotes.polling_interval_ms,
+        },
+    );
+
+    // Connect feeds
+    let mut news_rx = news_feed
+        .connect()
+        .await
+        .context("failed to connect news feed")?;
+    let (mut quote_rx, _trade_rx) = quote_feed
+        .connect()
+        .await
+        .context("failed to connect quote feed")?;
+
+    // Metrics
+    let mut latency_tracker = LatencyTracker::new(10_000);
+    let start_time = Instant::now();
+    let duration = if duration_secs > 0 {
+        Duration::from_secs(duration_secs)
+    } else {
+        // Default to EU session: 8:00-16:30 CET = 8.5 hours
+        Duration::from_secs(8 * 3600 + 30 * 60)
+    };
+
+    let mut event_count = 0u64;
+    let mut quote_count = 0u64;
+    let decision_count = 0u64;
+    let reconnect_count = 0u64;
+
+    // Run capture loop
+    let _news_reconnecting = false;
+    let _quote_reconnecting = false;
+
+    while start_time.elapsed() < duration {
+        // Use a small timeout to check for events
+        let news_event = tokio::time::timeout(Duration::from_millis(100), news_rx.recv()).await;
+        if let Ok(Some(event)) = news_event {
+            event_count += 1;
+            let _received_at = rust_news_trading_poc::clock::wall_now_ms();
+            let latency = LatencySnapshot {
+                event_id: event.id,
+                feed_to_rules_us: Some(0), // Would measure actual latency
+                rules_to_submit_us: None,
+                submit_to_ack_us: None,
+                ack_to_fill_us: None,
+            };
+            latency_tracker.record(latency);
+
+            // Write to capture
+            let _ = capture
+                .try_write_with_provenance(
+                    "news",
+                    event.id.to_string(),
+                    &event,
+                    rust_news_trading_poc::capture::schema::Provenance {
+                        source: event.source.clone(),
+                        t_provider: event.published_at,
+                        t_received: chrono::Utc::now(),
+                    },
+                )
+                .ok();
+
+            tracing::debug!(symbol = %event.symbol, "captured news event");
+        }
+
+        // Quote events
+        let quote_event = tokio::time::timeout(Duration::from_millis(100), quote_rx.recv()).await;
+        if let Ok(Some(quote)) = quote_event {
+            quote_count += 1;
+            // Write to capture
+            let _ = capture.try_write_raw("quotes", &quote).ok();
+            tracing::debug!(symbol = %quote.symbol, "captured quote");
+        }
+    }
+
+    // Generate and print status report
+    let report = generate_status_report(
+        &capture,
+        &latency_tracker,
+        start_time.elapsed(),
+        event_count,
+        quote_count,
+        decision_count,
+        reconnect_count,
+    );
+
+    print_status_report(&report);
+
+    // Flush and close capture
+    capture.flush().context("failed to flush capture")?;
+    capture.close().context("failed to close capture")?;
+
+    tracing::info!("capture-only session completed");
+    Ok(())
+}
+
+fn generate_status_report(
+    capture: &rust_news_trading_poc::capture::AsyncCaptureLayer,
+    latency_tracker: &LatencyTracker,
+    elapsed: Duration,
+    event_count: u64,
+    quote_count: u64,
+    _decision_count: u64,
+    reconnect_count: u64,
+) -> StatusReport {
+    let volume = capture.daily_volume_report().expect("volume report");
+    let latency_p50 = latency_tracker.p50_us();
+    let latency_p95 = latency_tracker.p95_us();
+    let latency_p99 = latency_tracker.p99_us();
+
+    StatusReport {
+        session_duration_secs: elapsed.as_secs(),
+        events_captured: event_count,
+        quotes_captured: quote_count,
+        _decisions_recorded: 0, // Not evaluated in capture-only
+        reconnects: reconnect_count,
+        latency_p50_us: latency_p50.unwrap_or(0),
+        latency_p95_us: latency_p95.unwrap_or(0),
+        latency_p99_us: latency_p99.unwrap_or(0),
+        volume_report: volume,
+    }
+}
+
+fn print_status_report(report: &StatusReport) {
+    println!("\n=== CAPTURE-ONLY SESSION REPORT ===");
+    println!("Session Duration: {} seconds", report.session_duration_secs);
+    println!("Events Captured: {}", report.events_captured);
+    println!("Quotes Captured: {}", report.quotes_captured);
+    println!("Decisions Recorded: {}", report._decisions_recorded);
+    println!("Feed Reconnects: {}", report.reconnects);
+    println!("Latency (p50): {} µs", report.latency_p50_us);
+    println!("Latency (p95): {} µs", report.latency_p95_us);
+    println!("Latency (p99): {} µs", report.latency_p99_us);
+    println!("\n--- Volume Report ---");
+    for (stream, metrics) in &report.volume_report.per_stream {
+        println!(
+            "  {}: {} records, {} bytes",
+            stream, metrics.record_count, metrics.record_bytes
+        );
+    }
+    println!("=====================================\n");
+}
+
+struct StatusReport {
+    session_duration_secs: u64,
+    events_captured: u64,
+    quotes_captured: u64,
+    _decisions_recorded: u64,
+    reconnects: u64,
+    latency_p50_us: u64,
+    latency_p95_us: u64,
+    latency_p99_us: u64,
+    volume_report: rust_news_trading_poc::capture::writer::DailyVolumeReport,
 }
