@@ -8,6 +8,24 @@
 trading_mode = "paper"             # paper | live — "live" requires arming (spec §10)
 enable_virtual_exchange = false   # deterministic simulator for replay / stress tests
 
+# Virtual exchange simulator settings (SS-19, addendum §4).
+# Only read when enable_virtual_exchange = true. Everything here is a stress-test
+# knob: the point is to prove robustness (adverse fills, halts, latency), never
+# profitability. Every value is seeded, so the same run reproduces exactly.
+[profiles.virtual_exchange]
+seed = 20261213            # same seed -> same fills
+reaction_pct = 5.0         # how far a qualifying event moves the price, percent
+reaction_delay_ms = 0      # 0 = the order pays the moved price immediately
+base_latency_ms = 100      # venue latency before jitter
+latency_jitter_ms = 100    # extra latency drawn from the seed
+timeout_ms = 2000          # above this, a submission is a timeout not a reject
+partial_fill_probability = 0.25
+partial_fill_ratio = 0.5
+limit_fill_probability = 0.5
+halt_probability = 0.1     # can start a halt, including while a position is held
+halt_window_ms = 30000
+slippage_bps = 5.0
+
 # Wall-clock mode: "live" uses real feeds, "replay" uses data/fixtures.
 market_data_mode = "live"         # live | replay
 

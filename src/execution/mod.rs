@@ -9,7 +9,9 @@
 pub mod broker;
 pub mod idempotency;
 pub mod order_manager;
+pub mod virtual_exchange;
 
 pub use broker::{Broker, BrokerError, PaperBroker};
 pub use idempotency::IdempotencyLog;
 pub use order_manager::OrderManager;
+pub use virtual_exchange::{Fill, ReactionDirection, Rng, VirtualExchange, VirtualExchangeConfig};

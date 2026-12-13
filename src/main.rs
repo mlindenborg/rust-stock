@@ -44,9 +44,8 @@ async fn main() -> Result<()> {
              same shell to acknowledge live risk, then re-run."
         );
     }
-    if config.uses_virtual_exchange() {
-        tracing::warn!("virtual exchange simulator enabled: orders are simulated, not sent");
-    }
+    // Which venue the engine picked is logged by `Engine::new`, which is the only
+    // place that knows. `enable_virtual_exchange` is read there, not here.
 
     // Capture-only mode: no engine, no orders, just capture + status report
     if cli.capture_only {
