@@ -17,7 +17,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::venues::{Currency, LotSize, TickSize, VenueError, VenueMic, VenueRegistry};
+use crate::venues::{Currency, LotSize, TickSize, VenueError, VenueMic};
 
 /// An ISIN, validated with its Luhn check digit.
 ///
@@ -293,9 +293,6 @@ pub enum IdentityError {
         second: String,
     },
 
-    #[error("venue '{mic}' is not usable: {reason}")]
-    VenueUnusable { mic: String, reason: String },
-
     #[error(transparent)]
     Venue(#[from] VenueError),
 }
@@ -441,32 +438,6 @@ impl InstrumentRegistry {
             None => Err(IdentityError::UnknownInstrument {
                 symbol: symbol.to_string(),
                 mic: venue.to_string(),
-            }),
-        }
-    }
-
-    /// Resolve a symbol on a venue where the venue must also be tradable.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::resolve`], plus [`IdentityError::VenueUnusable`] when the
-    /// venue is registered but not entitled or otherwise unusable.
-    pub fn resolve_for_trading(
-        &self,
-        symbol: &str,
-        venue: &VenueMic,
-        venues: &VenueRegistry,
-    ) -> Result<&InstrumentIdentity, IdentityError> {
-        let identity = self.resolve(symbol, venue)?;
-        match venues.get(venue) {
-            Some(profile) if profile.is_usable() => Ok(identity),
-            Some(_) => Err(IdentityError::VenueUnusable {
-                mic: venue.to_string(),
-                reason: "venue is not entitled for market data".to_string(),
-            }),
-            None => Err(IdentityError::UnknownVenue {
-                mic: venue.to_string(),
-                symbol: symbol.to_string(),
             }),
         }
     }

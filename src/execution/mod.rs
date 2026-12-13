@@ -1,13 +1,15 @@
-//! Execution layer (spec §8, §11): the broker seam, the provider adapter seam,
-//! in-flight order tracking, and the idempotency that stops a reconnect from
-//! double-filling.
+//! Execution layer (spec §8, §11): the broker seam, in-flight order tracking,
+//! and the idempotency that stops a reconnect from double-filling.
+//!
+//! `broker_adapter` was removed in the 2026-12-13 codebase audit: its
+//! `BrokerAdapter` trait had one impl (`PassthroughAdapter`) and no caller, and
+//! spec §11 already provides the provider seam as `execution::Broker`. Add a
+//! second adapter with a real caller, or not at all.
 
 pub mod broker;
-pub mod broker_adapter;
 pub mod idempotency;
 pub mod order_manager;
 
 pub use broker::{Broker, BrokerError, PaperBroker};
-pub use broker_adapter::{BrokerAdapter, PassthroughAdapter, VenueRef};
 pub use idempotency::IdempotencyLog;
 pub use order_manager::OrderManager;

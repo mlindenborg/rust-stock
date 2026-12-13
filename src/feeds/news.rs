@@ -193,50 +193,13 @@ impl NewsFeed for HttpPollFeed {
     }
 }
 
-/// WebSocket feed for sub-second breaking news.
-pub struct WsFeed {
-    pub name: String,
-    pub options: NewsFeedOptions,
-}
-
-impl WsFeed {
-    #[must_use]
-    pub fn new(name: impl Into<String>, options: NewsFeedOptions) -> Self {
-        Self {
-            name: name.into(),
-            options,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl NewsFeed for WsFeed {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn polling_interval(&self) -> Duration {
-        Duration::from_millis(self.options.polling_interval_ms.max(1))
-    }
-
-    async fn connect(&self) -> Result<mpsc::Receiver<NewsEvent>, FeedError> {
-        let (tx, rx) = mpsc::channel::<NewsEvent>(1_024);
-
-        let feed_name = self.name.clone();
-        let url = self.options.url.clone();
-
-        tokio::spawn(async move {
-            // TODO(feed): tokio-tungstenite connect + frame parsing, with the
-            // reconnect policy from `reconnect.rs`. Stubbed by SS-6.
-            tracing::info!(feed = %feed_name, url = %url, "ws feed connected (stub)");
-        });
-
-        let _tx = tx;
-        Ok(rx)
-    }
-}
-
 /// Errors surfaced by a news feed.
+///
+/// `WsFeed` was removed in the 2026-12-13 codebase audit: its `connect` logged
+/// "ws feed connected (stub)", dropped its sender and returned a channel that
+/// could never receive anything. It was a fake that satisfied the trait. When
+/// SS-6's WebSocket work lands, it comes back with tokio-tungstenite declared
+/// in `Cargo.toml` and a test that an event actually arrives.
 #[derive(Debug, thiserror::Error)]
 pub enum FeedError {
     #[error("HTTP error: {0}")]

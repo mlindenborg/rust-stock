@@ -232,24 +232,12 @@ struct QuoteApiQuote {
     timestamp: DateTime<Utc>,
 }
 
-/// Generic trade API response structures (stubbed for future use).
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct TradeApiResponse {
-    trades: Vec<TradeApiTrade>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct TradeApiTrade {
-    symbol: String,
-    price: f64,
-    size: u32,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    timestamp: DateTime<Utc>,
-}
-
 /// Parse the provider's quote JSON response into [`Quote`]s.
+///
+/// The trade response (`parse_trade_response`) was removed in the 2026-12-13
+/// codebase audit: it was `#[allow(dead_code)]` and labelled "stubbed for future
+/// use", i.e. code for a caller that does not exist. Add it with the trade feed
+/// that needs it.
 fn parse_quote_response(response: QuoteApiResponse) -> Result<Vec<Quote>, QuoteFeedError> {
     let mut quotes = Vec::new();
     for q in response.quotes {
@@ -267,22 +255,4 @@ fn parse_quote_response(response: QuoteApiResponse) -> Result<Vec<Quote>, QuoteF
         });
     }
     Ok(quotes)
-}
-
-/// Parse the provider's trade JSON response into [`Trade`]s (stubbed for future use).
-#[allow(dead_code)]
-fn parse_trade_response(response: TradeApiResponse) -> Result<Vec<Trade>, QuoteFeedError> {
-    let mut trades = Vec::new();
-    for t in response.trades {
-        let symbol = t.symbol.parse().map_err(|e| {
-            QuoteFeedError::Connection(format!("unknown symbol {}: {}", t.symbol, e))
-        })?;
-        trades.push(Trade {
-            symbol,
-            price: t.price,
-            size: t.size,
-            timestamp: t.timestamp,
-        });
-    }
-    Ok(trades)
 }
