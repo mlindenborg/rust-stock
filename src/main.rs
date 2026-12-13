@@ -15,11 +15,11 @@ use clap::Parser;
 use tokio::time::Instant;
 
 use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
-use rust_news_trading_poc::config::live_arming_present;
+use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use rust_news_trading_poc::{
-    AppConfig, CliConfig, Engine, HttpPollFeed, HttpQuoteFeed, MarketDataFeed, MarketDataOptions,
-    NewsFeed, NewsFeedOptions, VERSION,
+    AppConfig, CliConfig, DeterministicQuoteFeed, Engine, FixtureNewsFeed, HttpPollFeed,
+    HttpQuoteFeed, MarketDataFeed, MarketDataOptions, NewsFeed, NewsFeedOptions, VERSION,
 };
 
 #[tokio::main]
@@ -53,26 +53,57 @@ async fn main() -> Result<()> {
     }
 
     let feed_config = config.feeds.clone();
+    let replay = config.market_data_mode == MarketDataMode::Replay;
     let engine = Engine::new(config);
 
-    let news_feed: Arc<dyn NewsFeed> = Arc::new(HttpPollFeed::new(
-        "news",
-        NewsFeedOptions {
-            url: feed_config.news.url.clone(),
-            api_key: feed_config.news.api_key.clone(),
-            polling_interval_ms: feed_config.news.polling_interval_ms,
-        },
-    ));
-
-    let quote_feed: Arc<dyn MarketDataFeed> = Arc::new(HttpQuoteFeed::new(
-        "market-data",
-        MarketDataOptions {
-            url: feed_config.quotes.url.clone(),
-            api_key: feed_config.quotes.api_key.clone(),
-            symbols: feed_config.quotes.symbols.clone(),
-            polling_interval_ms: feed_config.quotes.polling_interval_ms,
-        },
-    ));
+    let (news_feed, quote_feed): (Arc<dyn NewsFeed>, Arc<dyn MarketDataFeed>) = if replay {
+        // SS-18: offline replay — no network, deterministic, fixture-driven.
+        let fixture_path = cli
+            .fixture
+            .clone()
+            .unwrap_or_else(|| "data/fixtures/strategy_replay.jsonl".to_string());
+        let news = FixtureNewsFeed::new(
+            "replay",
+            &fixture_path,
+            NewsFeedOptions {
+                url: fixture_path.clone(),
+                api_key: None,
+                polling_interval_ms: feed_config.news.polling_interval_ms,
+            },
+        )
+        .context("failed to load news fixture")?;
+        let quotes = DeterministicQuoteFeed::new(
+            "replay",
+            MarketDataOptions {
+                url: fixture_path.clone(),
+                api_key: None,
+                symbols: feed_config.quotes.symbols.clone(),
+                polling_interval_ms: feed_config.quotes.polling_interval_ms,
+            },
+            200.0,
+            cli.seed,
+        );
+        (Arc::new(news), Arc::new(quotes))
+    } else {
+        let news = HttpPollFeed::new(
+            "news",
+            NewsFeedOptions {
+                url: feed_config.news.url.clone(),
+                api_key: feed_config.news.api_key.clone(),
+                polling_interval_ms: feed_config.news.polling_interval_ms,
+            },
+        );
+        let quotes = HttpQuoteFeed::new(
+            "market-data",
+            MarketDataOptions {
+                url: feed_config.quotes.url.clone(),
+                api_key: feed_config.quotes.api_key.clone(),
+                symbols: feed_config.quotes.symbols.clone(),
+                polling_interval_ms: feed_config.quotes.polling_interval_ms,
+            },
+        );
+        (Arc::new(news), Arc::new(quotes))
+    };
 
     engine.run(news_feed, quote_feed).await?;
     Ok(())
@@ -97,25 +128,58 @@ async fn run_capture_only(config: AppConfig, duration_secs: u64) -> Result<()> {
     capture.register_stream("fills", None);
     capture.register_stream("latency", None);
 
-    // Create feeds
-    let news_feed = HttpPollFeed::new(
-        "news",
-        NewsFeedOptions {
-            url: feed_config.news.url.clone(),
-            api_key: feed_config.news.api_key.clone(),
-            polling_interval_ms: feed_config.news.polling_interval_ms,
-        },
-    );
+    // Create feeds — replay mode uses the offline, deterministic transports.
+    let replay = config.market_data_mode == MarketDataMode::Replay;
+    let news_feed: Arc<dyn NewsFeed>;
+    let quote_feed: Arc<dyn MarketDataFeed>;
 
-    let quote_feed = HttpQuoteFeed::new(
-        "market-data",
-        MarketDataOptions {
-            url: feed_config.quotes.url.clone(),
-            api_key: feed_config.quotes.api_key.clone(),
-            symbols: feed_config.quotes.symbols.clone(),
-            polling_interval_ms: feed_config.quotes.polling_interval_ms,
-        },
-    );
+    if replay {
+        let fixture_path = config
+            .replay_fixture
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("data/fixtures/strategy_replay.jsonl"));
+        news_feed = Arc::new(
+            FixtureNewsFeed::new(
+                "replay",
+                &fixture_path,
+                NewsFeedOptions {
+                    url: fixture_path.display().to_string(),
+                    api_key: None,
+                    polling_interval_ms: feed_config.news.polling_interval_ms,
+                },
+            )
+            .context("failed to load news fixture")?,
+        );
+        quote_feed = Arc::new(DeterministicQuoteFeed::new(
+            "replay",
+            MarketDataOptions {
+                url: fixture_path.display().to_string(),
+                api_key: None,
+                symbols: feed_config.quotes.symbols.clone(),
+                polling_interval_ms: feed_config.quotes.polling_interval_ms,
+            },
+            200.0,
+            config.replay_seed,
+        ));
+    } else {
+        news_feed = Arc::new(HttpPollFeed::new(
+            "news",
+            NewsFeedOptions {
+                url: feed_config.news.url.clone(),
+                api_key: feed_config.news.api_key.clone(),
+                polling_interval_ms: feed_config.news.polling_interval_ms,
+            },
+        ));
+        quote_feed = Arc::new(HttpQuoteFeed::new(
+            "market-data",
+            MarketDataOptions {
+                url: feed_config.quotes.url.clone(),
+                api_key: feed_config.quotes.api_key.clone(),
+                symbols: feed_config.quotes.symbols.clone(),
+                polling_interval_ms: feed_config.quotes.polling_interval_ms,
+            },
+        ));
+    }
 
     // Connect feeds
     let mut news_rx = news_feed

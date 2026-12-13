@@ -60,6 +60,7 @@ pub use engine::Engine;
 pub use execution::{Broker, PaperBroker, VirtualExchange, VirtualExchangeConfig};
 pub use feeds::market_data::{HttpQuoteFeed, MarketDataFeed, MarketDataOptions};
 pub use feeds::news::{HttpPollFeed, NewsFeed, NewsFeedOptions};
+pub use feeds::replay::{DeterministicQuoteFeed, FixtureNewsFeed};
 pub use model::{
     KNOWN_SYMBOLS, NewsCategory, NewsEvent, Order, OrderSide, OrderStatus, OrderType, Position,
     Quote, RuleDecision, Sentiment, Symbol,
