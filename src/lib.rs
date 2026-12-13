@@ -46,6 +46,8 @@ pub mod positions;
 pub mod risk;
 pub mod strategy;
 pub mod telemetry;
+/// Allowlist lookup — allowed / excluded / unknown (SS-8).
+pub mod universe;
 
 pub use config::{AppConfig, CliConfig, ConfigValidationError, TradingMode};
 pub use engine::Engine;
@@ -61,6 +63,7 @@ pub use telemetry::metric_registry::{
     DECISION_TO_ORDER_SUBMIT_MS, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,
     STAGE_CACHE_LOOKUP_MS, STAGE_RULES_MS,
 };
+pub use universe::{Allowlist, Coverage, Provenance, UniverseStatus};
 
 /// Crate version, for startup logs and `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

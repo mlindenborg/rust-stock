@@ -1,0 +1,814 @@
+# Tradable universe — EU (Nordic) placeholder (SS-8, spec §6, §10).
+#
+# This is the initial EU liquid-universe placeholder the story asks for:
+# instruments with documented selection criteria, loaded by swapping it in for
+# `config/instruments.toml` on the command line:
+#
+#   rust-news-trading-poc --config config/strategy.toml,config/risk.toml,config/universe_placeholder_eu.toml
+#
+# Config files merge, they do not concatenate: the last `[[instruments]]` source
+# wins, so listing this file replaces `config/instruments.toml`.
+#
+# ## Selection criteria (documented, manual — SS-8)
+#
+# 1. **Venue.** Nasdaq Nordic only — Copenhagen (XCSE), Stockholm (XSTO),
+#    Helsinki (XHEL) and Iceland (XICE) — because ADR 001 selects Nasdaq
+#    Nordic (WAPI + GCF) as the entitled market-data source. Euronext Oslo is
+#    deliberately absent: it is outside the ADR's venue decision.
+# 2. **Instrument type.** Ordinary shares only. ETFs, funds, bonds and index
+#    instruments are not tradable instruments (spec §10).
+# 3. **One company, one row, liquid line only.** Nordic issuers list A/B
+#    classes; only the liquid line is carried, so a company never resolves to
+#    two instruments (spec §7 unambiguous resolution). Secondary listings and
+#    OTC lines are out.
+# 4. **Liquidity band.** Large-cap / top-turnover names per venue, which is
+#    addendum §3.1's 50-100 starting symbols — the addendum wins over the
+#    story's "a few hundred", and the set is not widened until replay shows a
+#    net-positive result on it.
+#
+# ## Provenance is mandatory (AC3)
+#
+# Every row carries `source` and `as_of`. A row without them is fail-closed by
+# `universe::Allowlist`, never tradable. They are repeated per row on purpose:
+# TOML has no default values across array-of-tables, and a provenance column
+# that can be silently inherited is not provenance.
+#
+# ## What this file deliberately does not assert
+#
+# This is placeholder *selection*, not market data. No ISIN, market
+# capitalisation, average daily volume or price is asserted anywhere: `isin`
+# and the screening thresholds come from the instrument master built by the
+# overnight pipeline, which SS-8 puts out of scope. Loading this file therefore
+# reports every row as `unresolved (no Symbol yet)` — the engine's `Symbol`
+# model predates the venue-agnostic identity model (SS-10), so these rows are
+# configured but not yet tradable. That is the honest state of the universe
+# today, and it is what the coverage line in the startup log is for.
+#
+# `min_price` / `min_avg_daily_volume` are omitted (0.0 = no threshold) because
+# asserting per-instrument liquidity numbers here would be inventing data.
+#
+# ## Exclusions
+#
+# An excluded instrument is expressed on the row itself, never by deleting it:
+#
+#   [[instruments]]
+#   symbol = "EXAMPLE"
+#   name = "..."
+#   exchange = "XSTO"
+#   currency = "SEK"
+#   source = "placeholder-eu-liquid"
+#   as_of = "2026-12-13T00:00:00Z"
+#   allow = false
+#   exclusion_reason = "thin liquidity: average daily volume below the documented threshold"
+
+# --- Nasdaq Copenhagen (XCSE) — DKK ------------------------------------------
+
+[[instruments]]
+symbol = "NOVO-B"
+name = "Novo Nordisk A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "DSV"
+name = "DSV A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NSIS-B"
+name = "Novonesis A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "VWS"
+name = "Vestas Wind Systems A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ORSTED"
+name = "Orsted A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "CARL-B"
+name = "Carlsberg A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "COLO-B"
+name = "Coloplast A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "GMAB"
+name = "Genmab A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "DANSKE"
+name = "Danske Bank A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "MAERSK-B"
+name = "A.P. Moller - Maersk A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TRYG"
+name = "Tryg A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "PNDORA"
+name = "Pandora A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "JYSK"
+name = "Jyske Bank A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SYDB"
+name = "Sydbank A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "GN"
+name = "GN Store Nord A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "WDH"
+name = "William Demant Holding A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NETC"
+name = "Netcompany Group A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ZEAL"
+name = "Zealand Pharma A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "AMBU-B"
+name = "Ambu A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ISS"
+name = "ISS A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ALMB"
+name = "Alm. Brand A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "DFDS"
+name = "DFDS A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TOP"
+name = "Topdanmark A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "FLS"
+name = "FLSmidth & Co. A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ROCK-B"
+name = "Rockwool A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SPNO-B"
+name = "Spar Nord Bank A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TDC"
+name = "TDC Holding A/S"
+exchange = "XCSE"
+currency = "DKK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+# --- Nasdaq Stockholm (XSTO) — SEK -------------------------------------------
+
+[[instruments]]
+symbol = "INVE-B"
+name = "Investor AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ATCO-A"
+name = "Atlas Copco AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "VOLV-B"
+name = "Volvo AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ERIC-B"
+name = "Telefonaktiebolaget LM Ericsson AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SEB-A"
+name = "Skandinaviska Enskilda Banken AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SHB-A"
+name = "Handelsbanken AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SWED-A"
+name = "Swedbank AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SAND"
+name = "Sandvik AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ASSA-B"
+name = "Assa Abloy AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "EQT"
+name = "EQT AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "HEXA-B"
+name = "Hexagon AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SKF-B"
+name = "AB SKF"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TELIA"
+name = "Telia Company AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TEL2-B"
+name = "Tele2 AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SECU-B"
+name = "Securitas AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ESSITY-B"
+name = "Essity AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "HM-B"
+name = "H & M Hennes & Mauritz AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "GETI-B"
+name = "Getinge AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ALFA"
+name = "Alfa Laval AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SAAB-B"
+name = "Saab AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "EVO"
+name = "Evolution AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SINCH"
+name = "Sinch AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NIBE-B"
+name = "NIBE Industrier AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "EPI-A"
+name = "Epiroc AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ADDT-B"
+name = "Addtech AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "LIFCO-B"
+name = "Lifco AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "INDT-B"
+name = "Indutrade AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "LAGRC-B"
+name = "Lagercrantz Group AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TREL-B"
+name = "Trelleborg AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "INDUST-A"
+name = "Industrivarden AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "LUND-B"
+name = "L E Lundbergforetagen AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "LATO-B"
+name = "Latour AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "HPOL-B"
+name = "Hexpol AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "VOLCAR-B"
+name = "Volvo Car AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "EMBRAC-B"
+name = "Embracer Group AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ALIV-SDB"
+name = "Autoliv Inc."
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SAGA-B"
+name = "Sagax AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SF"
+name = "Stillfront Group AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SKA-B"
+name = "Skanska AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NCC-B"
+name = "NCC AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "PEAB-B"
+name = "Peab AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "JM"
+name = "JM AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "HUSQ-B"
+name = "Husqvarna AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "THULE"
+name = "Thule Group AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "AAK"
+name = "AAK AB"
+exchange = "XSTO"
+currency = "SEK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+# --- Nasdaq Helsinki (XHEL) — EUR -------------------------------------------
+
+[[instruments]]
+symbol = "NOKIA"
+name = "Nokia Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NESTE"
+name = "Neste Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SAMPO"
+name = "Sampo Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NDA-FI"
+name = "Nordea Bank Abp"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "KNEBV"
+name = "Kone Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "FORTUM"
+name = "Fortum Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "UPM"
+name = "UPM-Kymmene Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "STERV"
+name = "Stora Enso Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "WRT1V"
+name = "Wartsila Oyj Abp"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "METSO"
+name = "Metso Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "VALMT"
+name = "Valmet Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ELISA"
+name = "Elisa Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TIETO"
+name = "TietoEVRY Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "KEMIRA"
+name = "Kemira Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "METSB"
+name = "Metsa Board Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ORNBV"
+name = "Orion Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "HUH1V"
+name = "Huhtamaki Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "OUT1V"
+name = "Outokumpu Oyj"
+exchange = "XHEL"
+currency = "EUR"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+# --- Nasdaq Iceland (XICE) — ISK --------------------------------------------
+
+[[instruments]]
+symbol = "ARION"
+name = "Arion banki hf."
+exchange = "XICE"
+currency = "ISK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ISB"
+name = "Islandsbanki hf."
+exchange = "XICE"
+currency = "ISK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SIMINN"
+name = "Siminn hf."
+exchange = "XICE"
+currency = "ISK"
+source = "placeholder-eu-liquid"
+as_of = "2026-12-13T00:00:00Z"

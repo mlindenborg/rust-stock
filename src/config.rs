@@ -190,12 +190,54 @@ impl Default for LatencyTargets {
 }
 
 /// One `[[instruments]]` row from `config/instruments.toml`.
+///
+/// The allowlist side of the schema (`allow`, `exclusion_reason`, `source`,
+/// `as_of`) is validated by [`crate::universe::Allowlist`] at startup; see that
+/// module for how a bad row is handled.
+///
+/// `min_price` and `min_avg_daily_volume` are the pre-trade screening
+/// thresholds from spec §7's market gates. They are validated here but read by
+/// the risk layer once the pre-trade screening story lands — the universe
+/// selection itself stays a manual, documented decision (SS-8).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InstrumentConfig {
     pub symbol: String,
     pub name: String,
+    /// The venue the instrument is listed on, as a MIC code where one exists
+    /// (`XCSE`, `XSTO`, `XHEL`, `XCOB`). SS-10 introduces the venue-qualified
+    /// identity model this column feeds; a separate `venue` column would
+    /// duplicate it.
     pub exchange: String,
     pub currency: String,
+    /// ISIN, when known. Part of the venue-agnostic identity model (SS-10).
+    #[serde(default)]
+    pub isin: Option<String>,
+    /// Human-readable provenance source, e.g. `"placeholder-eu-liquid"`
+    /// (spec §6). Mandatory: a row without it is fail-closed.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// When the instrument was selected, as an RFC-3339 timestamp (spec §6).
+    /// Mandatory: a row without it, or with an unparseable one, is fail-closed.
+    #[serde(default)]
+    pub as_of: Option<String>,
+    /// Whether the instrument may be traded at all. Defaults to `true` so a
+    /// row that omits it is a normal, allowed instrument.
+    #[serde(default = "default_allow")]
+    pub allow: bool,
+    /// Why the instrument is excluded. Required when `allow = false`: an
+    /// unexplained exclusion is fail-closed rather than honoured (spec §10).
+    #[serde(default)]
+    pub exclusion_reason: Option<String>,
+    /// Minimum price for pre-trade screening. `0.0` means no threshold.
+    #[serde(default)]
+    pub min_price: f64,
+    /// Minimum average daily volume in shares. `0.0` means no threshold.
+    #[serde(default)]
+    pub min_avg_daily_volume: f64,
+}
+
+fn default_allow() -> bool {
+    true
 }
 
 /// Top-level application configuration.
@@ -265,9 +307,19 @@ impl Default for AppConfig {
                 .iter()
                 .map(|s| InstrumentConfig {
                     symbol: (*s).to_string(),
-                    name: (*s).to_string(),
+                    name: format!("{s} (auto-generated)"),
                     exchange: "NASDAQ".into(),
                     currency: "USD".into(),
+                    isin: None,
+                    // No `as_of`: the built-in fallback is not a audited
+                    // selection, so every row is fail-closed until a real
+                    // `config/instruments.toml` is shipped (SS-8, spec §6).
+                    source: Some("default-universe".into()),
+                    as_of: None,
+                    allow: true,
+                    exclusion_reason: None,
+                    min_price: 0.0,
+                    min_avg_daily_volume: 0.0,
                 })
                 .collect(),
         }
@@ -399,6 +451,7 @@ impl AppConfig {
     /// 2. Live mode requires explicit arming via `POC_ARM_LIVE`.
     /// 3. Secrets (api_key) must come from environment variables, not config files.
     /// 4. Required config sections are present.
+    /// 5. The instrument universe is unambiguous (SS-8).
     ///
     /// # Errors
     ///
@@ -431,6 +484,12 @@ impl AppConfig {
         if self.instruments.is_empty() {
             return Err(ConfigValidationError::EmptyInstrumentsList);
         }
+
+        // 4. The universe must be unambiguous: one ticker per instrument, and
+        // every row must name one. A duplicate would make the allowlist a
+        // silent coin flip (spec §10). Row-level problems do not abort
+        // startup — they fail that row closed, see `universe::Allowlist`.
+        crate::universe::Allowlist::build(&self.instruments)?;
 
         // 4. Risk limits must be positive
         if self.risk.max_positions == 0 {
@@ -472,6 +531,9 @@ pub enum ConfigValidationError {
     InvalidRiskLimit { field: String },
     #[error("duplicate instrument symbol '{symbol}' in universe (spec §10)")]
     DuplicateInstrument { symbol: String },
+    /// The universe could not be built (SS-8).
+    #[error(transparent)]
+    Universe(#[from] crate::universe::AllowlistError),
 }
 
 fn default_news_polling_interval_ms() -> u64 {
@@ -532,4 +594,96 @@ fn default_p95_ms() -> f64 {
 
 fn default_p99_ms() -> f64 {
     3_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A well-formed, allowed row.
+    fn row(symbol: &str) -> InstrumentConfig {
+        InstrumentConfig {
+            symbol: symbol.to_string(),
+            name: format!("{symbol} A/S"),
+            exchange: "XCSE".into(),
+            currency: "DKK".into(),
+            isin: None,
+            source: Some("test-source".into()),
+            as_of: Some("2026-01-05T00:00:00Z".to_string()),
+            allow: true,
+            exclusion_reason: None,
+            min_price: 10.0,
+            min_avg_daily_volume: 5_000_000.0,
+        }
+    }
+
+    fn config_with(instruments: Vec<InstrumentConfig>) -> AppConfig {
+        AppConfig {
+            instruments,
+            ..AppConfig::default()
+        }
+    }
+
+    /// AC1: an ambiguous universe aborts startup. Config validation is the
+    /// gate `AppConfig::load` runs, so this is the "fails startup" half.
+    #[test]
+    fn a_duplicate_ticker_aborts_config_validation() {
+        let config = config_with(vec![row("AAPL"), row("AAPL")]);
+
+        let err = config
+            .validate()
+            .expect_err("a duplicate ticker must abort validation");
+        assert!(
+            matches!(err, ConfigValidationError::Universe(_)),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("AAPL"), "got: {err}");
+    }
+
+    /// AC1: row-level problems do not abort startup - they fail that row
+    /// closed, which is the other permitted behaviour.
+    #[test]
+    fn a_row_without_provenance_still_lets_the_rest_of_the_universe_load() {
+        let config = config_with(vec![
+            InstrumentConfig {
+                source: None,
+                ..row("AAPL")
+            },
+            row("MSFT"),
+        ]);
+
+        config
+            .validate()
+            .expect("a missing-provenance row must not abort startup");
+
+        let allowlist =
+            crate::universe::Allowlist::build(&config.instruments).expect("the universe builds");
+        assert!(!allowlist.lookup("AAPL").is_allowed());
+        assert_eq!(
+            allowlist.lookup("MSFT"),
+            crate::universe::UniverseStatus::Allowed
+        );
+    }
+
+    /// AC3: the shipped universe must carry provenance on every row, or the
+    /// whole POC universe fails closed.
+    #[test]
+    fn the_built_in_universe_carries_provenance_on_every_row() {
+        let config = AppConfig::default();
+
+        for cfg in &config.instruments {
+            assert!(cfg.source.is_some(), "{} has no source", cfg.symbol);
+            // No `as_of` by design: the built-in fallback is not an audited
+            // selection, so it fails closed until `config/instruments.toml` is
+            // loaded. Shipping a date in code would fake provenance.
+        }
+
+        let allowlist =
+            crate::universe::Allowlist::build(&config.instruments).expect("the universe builds");
+        assert_eq!(
+            allowlist.coverage().total_rows,
+            config.instruments.len(),
+            "the built-in universe covers every row"
+        );
+    }
 }
