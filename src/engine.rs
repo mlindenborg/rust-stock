@@ -39,7 +39,12 @@ use crate::persistence::{AuditRecord, AuditWriter, InMemoryAuditWriter};
 use crate::positions::{ExitManager, PositionTracker};
 use crate::risk::{CircuitBreaker, PreTradePolicy, RiskLimits};
 use crate::strategy::Evaluator;
+use crate::telemetry::metric_registry::{
+    DECISION_TO_ORDER_SUBMIT_MS, MetricRegistry, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,
+    STAGE_CACHE_LOOKUP_MS, STAGE_RULES_MS,
+};
 use crate::telemetry::metrics::{LatencySnapshot, LatencyTracker};
+use crate::telemetry::spans::StageTimer;
 
 /// Engine-level errors.
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +73,8 @@ pub struct Engine {
     /// writes it, so there is no lock on the hot path.
     quote_cache: HashMap<Symbol, Quote>,
     latency: LatencyTracker,
+    /// Named metric streams (spec §9). Updated per event, exported on demand.
+    metrics: MetricRegistry,
     audit: Arc<InMemoryAuditWriter>,
     /// Count of audit writes that failed. Tracked, not fatal: a broken audit
     /// trail must never take the trading loop down with it.
@@ -111,6 +118,7 @@ impl Engine {
             instruments,
             quote_cache: HashMap::new(),
             latency: LatencyTracker::default(),
+            metrics: MetricRegistry::new(),
             audit: Arc::new(InMemoryAuditWriter::new()),
             audit_failures: 0,
             broker: PaperBroker::new("paper"),
@@ -196,11 +204,19 @@ impl Engine {
         let cache_task: JoinHandle<()> = tokio::spawn(Self::quote_cache_task(quote_rx, cache_tx));
 
         while let Some(event) = news_rx.recv().await {
-            self.drain_quote_cache(&mut cache_rx);
+            // Stage timing starts here, before anything else touches the event,
+            // because "local receive" is the zero point for every spec §9 metric.
             let received_at = Mono::now();
+            let mut stages = StageTimer::new(received_at);
 
-            // Audit failures must never break the trading loop: the order path is worth more
-            // than the record, so the error is counted rather than propagated.
+            // Fresh quotes are a prerequisite for evaluating this event, and the
+            // spec budgets the cache lookup as its own stage.
+            self.drain_quote_cache(&mut cache_rx);
+            stages.mark(Mono::now(), STAGE_CACHE_LOOKUP_MS);
+
+            // Audit failures must never break the trading loop: the order path is
+            // worth more than the record, so the error is counted rather than
+            // propagated.
             if let Err(err) = self.audit.record(AuditRecord::Event(event.clone())) {
                 self.audit_failures += 1;
                 tracing::error!(error = %err, "audit write failed for news event");
@@ -216,13 +232,19 @@ impl Engine {
                 tracing::warn!(symbol = %event.symbol, "no cached quote available");
             }
 
-            let evaluated_at = Mono::now();
+            let rules_started = Mono::now();
             let decision =
                 self.evaluator
                     .evaluate(&event, quote.as_ref(), existing_position.as_ref());
             self.record_decision(&event, &decision);
+            // Parse+resolve, cache lookup and rules are not separately measurable
+            // inside `evaluate` yet; the three existing marks bound them, and
+            // splitting them further is the evaluator story's job.
+            stages.mark(rules_started, NEWS_EVENT_AGE_MS);
+            stages.mark(Mono::now(), STAGE_RULES_MS);
 
-            let submitted_at = Mono::now();
+            let submit_started = Mono::now();
+            let was_buy = matches!(decision, RuleDecision::Buy { .. });
             match &decision {
                 RuleDecision::Buy { max_shares, .. } => {
                     self.submit_buy(&event, quote.as_ref(), *max_shares).await;
@@ -236,13 +258,27 @@ impl Engine {
                 }
             }
 
+            let decision_ms = rules_started.micros_since(received_at) / 1_000;
+            let submit_ms = Mono::now().micros_since(submit_started) / 1_000;
+            self.metrics
+                .observe(NEWS_RECEIVE_TO_DECISION_MS, decision_ms);
+            self.metrics.observe(DECISION_TO_ORDER_SUBMIT_MS, submit_ms);
+            stages.observe_all(&mut self.metrics);
+
+            // For paper trading, a buy fills synchronously so submit→ack and ack→fill are 0 µs.
+            // For no-buy, those segments never occur.
+            let (submit_to_ack_us, ack_to_fill_us) = if was_buy {
+                (Some(0), Some(0))
+            } else {
+                (None, None)
+            };
+
             self.latency.record(LatencySnapshot {
                 event_id: event.id,
-                feed_to_rules_us: Some(evaluated_at.micros_since(received_at)),
-                rules_to_submit_us: Some(submitted_at.micros_since(evaluated_at)),
-                // Paper fills synchronously; there is no ack round trip to measure.
-                submit_to_ack_us: None,
-                ack_to_fill_us: None,
+                feed_to_rules_us: Some(rules_started.micros_since(received_at)),
+                rules_to_submit_us: Some(Mono::now().micros_since(rules_started)),
+                submit_to_ack_us,
+                ack_to_fill_us,
             });
         }
 

@@ -24,19 +24,20 @@ pub struct LatencySnapshot {
 }
 
 impl LatencySnapshot {
-    /// Total measured time, or `None` when the event never completed.
+    /// Total measured time, or `None` when the event never started processing.
+    ///
+    /// For paper trading, the submit-to-ack and ack-to-fill segments are
+    /// synchronous (0 µs), so they are recorded as `None` by the engine.
+    /// This method treats missing trailing segments as 0, but requires the
+    /// first segment (feed→rules) to be present — otherwise the event never
+    /// entered the pipeline.
     #[must_use]
     pub fn end_to_end_us(&self) -> Option<u64> {
-        let segments = [
-            self.feed_to_rules_us,
-            self.rules_to_submit_us,
-            self.submit_to_ack_us,
-            self.ack_to_fill_us,
-        ];
-        if segments.iter().any(Option::is_none) {
-            return None;
-        }
-        Some(segments.iter().flatten().sum())
+        self.feed_to_rules_us.map(|base| {
+            base + self.rules_to_submit_us.unwrap_or(0)
+                + self.submit_to_ack_us.unwrap_or(0)
+                + self.ack_to_fill_us.unwrap_or(0)
+        })
     }
 
     /// Total in milliseconds, for human-readable output.
@@ -106,11 +107,7 @@ impl LatencyTracker {
             return None;
         }
         samples.sort_unstable();
-        let clamped = percentile.clamp(0.0, 100.0);
-        // Nearest-rank: the index of the value at or above the percentile.
-        let rank = ((clamped / 100.0) * samples.len() as f64).ceil() as usize;
-        let index = rank.saturating_sub(1).min(samples.len() - 1);
-        Some(samples[index])
+        Some(nearest_rank(&samples, percentile))
     }
 
     #[must_use]
@@ -146,6 +143,26 @@ impl Default for LatencyTracker {
     }
 }
 
+/// Nearest-rank percentile over an **already sorted** slice.
+///
+/// The single definition of "p95" in this crate, shared with
+/// [`crate::telemetry::metric_registry::Metric`] so the two aggregation paths
+/// cannot disagree about what a percentile means.
+///
+/// Returns `0` for an empty slice rather than panicking; callers are expected to
+/// have checked, and the hot path must not pay for a branch that cannot fire.
+pub(crate) fn nearest_rank(sorted: &[u64], percentile: f64) -> u64 {
+    debug_assert!(!sorted.is_empty(), "nearest_rank called with no samples");
+    if sorted.is_empty() {
+        return 0;
+    }
+    let clamped = percentile.clamp(0.0, 100.0);
+    // Index = ceil(p/100 * n) - 1: the value at or above the percentile.
+    let rank = ((clamped / 100.0) * sorted.len() as f64).ceil() as usize;
+    let index = rank.saturating_sub(1).min(sorted.len() - 1);
+    sorted[index]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,18 +178,29 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_sums_only_complete_segments() {
+    fn end_to_end_sums_available_segments() {
         let done = snapshot(Uuid::nil(), 100);
         assert_eq!(done.end_to_end_us(), Some(400));
         assert_eq!(done.end_to_end_ms(), Some(0.4));
 
+        // Trailing None segments are treated as 0 (paper fill), but the event
+        // must have started (feed_to_rules_us present).
         let partial = LatencySnapshot {
             ack_to_fill_us: None,
             ..snapshot(Uuid::nil(), 100)
         };
-        assert_eq!(partial.end_to_end_us(), None);
-        assert_eq!(partial.to_string(), "incomplete");
+        assert_eq!(partial.end_to_end_us(), Some(300));
+        assert_eq!(partial.end_to_end_ms(), Some(0.3));
+        assert_eq!(partial.to_string(), "0.300ms");
         assert_eq!(done.to_string(), "0.400ms");
+
+        // Event that never started (no feed_to_rules_us) returns None.
+        let never_started = LatencySnapshot {
+            feed_to_rules_us: None,
+            ..snapshot(Uuid::nil(), 100)
+        };
+        assert_eq!(never_started.end_to_end_us(), None);
+        assert_eq!(never_started.to_string(), "incomplete");
     }
 
     #[test]

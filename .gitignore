@@ -11,6 +11,9 @@
 /data/cache/*
 !/data/cache/.gitkeep
 
+# Data-lake capture output (runtime generated, never committed)
+/data/lake/
+
 # Licensed datasets must never be committed
 data/licensed/
 *.h5

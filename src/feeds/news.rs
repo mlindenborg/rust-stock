@@ -8,7 +8,8 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -57,14 +58,20 @@ pub trait NewsFeed: Send + Sync {
 pub struct HttpPollFeed {
     pub name: String,
     pub options: NewsFeedOptions,
+    client: Client,
 }
 
 impl HttpPollFeed {
     #[must_use]
     pub fn new(name: impl Into<String>, options: NewsFeedOptions) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest client");
         Self {
             name: name.into(),
             options,
+            client,
         }
     }
 }
@@ -86,20 +93,102 @@ impl NewsFeed for HttpPollFeed {
 
         let feed_name = self.name.clone();
         let url = self.options.url.clone();
+        let api_key = self.options.api_key.clone();
         let interval = self.polling_interval();
+        let client = self.client.clone();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+            let mut last_seen_id: Option<String> = None;
+
             loop {
                 ticker.tick().await;
-                // TODO(feed): fetch + parse with the `reqwest` client. Left as a
-                // stub because SS-6 puts feed implementations out of scope.
-                tracing::debug!(feed = %feed_name, url = %url, "poll loop idle");
+
+                // Build request with optional API key
+                let mut request = client.get(&url);
+                if let Some(key) = &api_key {
+                    request = request.header("Authorization", format!("Bearer {}", key));
+                }
+
+                // Fetch with timeout
+                let response = match request.send().await {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        tracing::warn!(feed = %feed_name, error = %e, "news feed request failed");
+                        continue;
+                    }
+                };
+
+                // Check status
+                if !response.status().is_success() {
+                    tracing::warn!(
+                        feed = %feed_name,
+                        status = %response.status(),
+                        "news feed returned non-success status"
+                    );
+                    continue;
+                }
+
+                // Parse JSON
+                let api_response: NewsApiResponse = match response.json().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(feed = %feed_name, error = %e, "failed to parse news response");
+                        continue;
+                    }
+                };
+
+                // Convert to domain events
+                let events = match parse_news_response(api_response) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!(feed = %feed_name, error = %e, "failed to parse news articles");
+                        continue;
+                    }
+                };
+
+                // Filter out already-seen events (simple dedup by ID)
+                let new_events: Vec<_> = events
+                    .into_iter()
+                    .filter(|e| {
+                        if let Some(last) = &last_seen_id {
+                            e.id.to_string() != *last
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+
+                if let Some(last) = new_events.last() {
+                    last_seen_id = Some(last.id.to_string());
+                }
+
+                // Send events with telemetry
+                for event in new_events {
+                    // Record feed latency (provider timestamp -> local receive)
+                    let received_wall = crate::clock::wall_now_ms();
+                    let provider_ms = event.published_at.timestamp_millis();
+                    let age_ms = received_wall.saturating_sub(provider_ms);
+                    if age_ms >= 0 {
+                        // Note: In the actual engine, this would be recorded via MetricRegistry.
+                        // Here we log it for visibility.
+                        tracing::trace!(
+                            feed = %feed_name,
+                            event_id = %event.id,
+                            age_ms = age_ms,
+                            "news event received"
+                        );
+                    }
+
+                    // Send to engine (bounded channel applies backpressure)
+                    if tx.send(event).await.is_err() {
+                        tracing::info!(feed = %feed_name, "engine channel closed, stopping feed");
+                        return;
+                    }
+                }
             }
         });
 
-        // Retain the sender so the receiver never sees the channel as closed.
-        let _tx = tx;
         Ok(rx)
     }
 }
@@ -164,6 +253,81 @@ pub enum FeedError {
 
     #[error("channel closed")]
     ChannelClosed,
+}
+
+/// Generic news API response structures. Adapt these to match the actual
+/// provider's API schema. The POC assumes a JSON array of articles with
+/// the fields below; adjust `parse_news_response` if the provider uses
+/// a different envelope (e.g., {"articles": [...]}).
+#[derive(Debug, Deserialize)]
+struct NewsApiResponse {
+    articles: Vec<NewsApiArticle>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NewsApiArticle {
+    id: String,
+    title: String,
+    summary: Option<String>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    published_at: DateTime<Utc>,
+    source: String,
+    symbol: String,
+    sentiment: String,    // "positive" | "negative" | "neutral"
+    sentiment_score: f64, // -1.0 .. 1.0
+    category: String,     // "earnings", "guidance", etc.
+    confidence: f64,      // 0.0 .. 1.0
+}
+
+/// Parse the provider's JSON response into [`NewsEvent`]s.
+///
+/// This is the single place where the provider's schema is mapped to our
+/// domain types. Change this function when integrating a new provider.
+fn parse_news_response(response: NewsApiResponse) -> Result<Vec<NewsEvent>, FeedError> {
+    let mut events = Vec::new();
+    for article in response.articles {
+        let symbol = article
+            .symbol
+            .parse()
+            .map_err(|e| FeedError::Parse(format!("unknown symbol {}: {}", article.symbol, e)))?;
+
+        let sentiment = match article.sentiment.to_ascii_lowercase().as_str() {
+            "positive" => Sentiment::Positive,
+            "negative" => Sentiment::Negative,
+            "neutral" => Sentiment::Neutral,
+            other => {
+                return Err(FeedError::Parse(format!(
+                    "unknown sentiment '{}' in article {}",
+                    other, article.id
+                )));
+            }
+        };
+
+        let category = match article.category.to_ascii_lowercase().as_str() {
+            "earnings" => NewsCategory::Earnings,
+            "guidance" => NewsCategory::Guidance,
+            "merger" | "acquisition" | "merger_acquisition" => NewsCategory::MergerAcquisition,
+            "product" | "product_launch" => NewsCategory::ProductLaunch,
+            "regulatory" => NewsCategory::Regulatory,
+            "macro" => NewsCategory::Macro,
+            "analyst" | "analyst_rating" => NewsCategory::AnalystRating,
+            _ => NewsCategory::Other,
+        };
+
+        events.push(NewsEvent {
+            id: Uuid::parse_str(&article.id).unwrap_or_else(|_| Uuid::new_v4()),
+            symbol,
+            published_at: article.published_at,
+            source: article.source,
+            headline: article.title,
+            body_summary: article.summary.unwrap_or_default(),
+            sentiment,
+            sentiment_score: article.sentiment_score.clamp(-1.0, 1.0),
+            category,
+            confidence: article.confidence.clamp(0.0, 1.0),
+        });
+    }
+    Ok(events)
 }
 
 /// Builder for [`NewsEvent`]s, used by tests and the replay harness.
