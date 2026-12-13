@@ -48,6 +48,8 @@ pub mod model;
 pub mod persistence;
 pub mod positions;
 pub mod risk;
+/// One-shot demo run mode and its session report (SS-20).
+pub mod sim;
 pub mod strategy;
 pub mod telemetry;
 /// Allowlist lookup — allowed / excluded / unknown (SS-8).

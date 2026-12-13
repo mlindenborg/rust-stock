@@ -1,0 +1,455 @@
+//! One-shot demo run: a seeded scenario through the real engine, then a
+//! readable session report (story SS-20).
+//!
+//! The point of this mode is to *see* the whole pipeline behave — a news event
+//! qualifies, the allowlist lets it through, the evaluator decides, the venue
+//! fills, a position opens, and every step carries a reason code — without a
+//! network, a broker, or capital.
+//!
+//! ## What it deliberately does not do
+//!
+//! Positions do not close: exits never submit orders yet (SS-21), so there is no
+//! realised P&L. The report says **unrealised** and marks positions to the last
+//! quote rather than implying a round trip that did not happen.
+
+use std::fmt::Write as _;
+
+use uuid::Uuid;
+
+use crate::config::AppConfig;
+use crate::engine::{Engine, EngineError};
+use crate::feeds::in_memory::{InMemoryNewsFeed, InMemoryQuoteFeed};
+use crate::model::{NewsCategory, NewsEvent, OrderSide, Quote, Sentiment, Symbol};
+use crate::persistence::AuditRecord;
+
+/// One news event in the scenario, with the quote that should be live when it
+/// arrives.
+#[derive(Clone, Debug)]
+pub struct ScenarioEvent {
+    /// The symbol the event is about.
+    pub symbol: Symbol,
+    /// The headline, which the keyword filter reads.
+    pub headline: String,
+    /// Direction and signed strength.
+    pub sentiment: Sentiment,
+    pub sentiment_score: f64,
+    /// Event class, which the category allowlist reads.
+    pub category: NewsCategory,
+    /// Provider confidence.
+    pub confidence: f64,
+    /// The quote live when the event arrives.
+    pub price: f64,
+}
+
+impl ScenarioEvent {
+    /// A qualifying, high-confidence event for `symbol`.
+    #[must_use]
+    pub fn qualifying(symbol: Symbol, headline: impl Into<String>, price: f64) -> Self {
+        Self {
+            symbol,
+            headline: headline.into(),
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.9,
+            category: NewsCategory::Earnings,
+            confidence: 0.9,
+            price,
+        }
+    }
+
+    /// An event that should be rejected by the keyword or confidence filter, so
+    /// the report shows a NO-BUY with a reason rather than only successes.
+    #[must_use]
+    pub fn noise(symbol: Symbol, headline: impl Into<String>, price: f64) -> Self {
+        Self {
+            symbol,
+            headline: headline.into(),
+            sentiment: Sentiment::Neutral,
+            sentiment_score: 0.0,
+            category: NewsCategory::Other,
+            confidence: 0.3,
+            price,
+        }
+    }
+
+    /// The event as it would arrive from a provider.
+    #[must_use]
+    pub fn to_news_event(&self, id: Uuid) -> NewsEvent {
+        NewsEvent {
+            id,
+            symbol: self.symbol,
+            published_at: chrono::Utc::now(),
+            source: "demo-scenario".into(),
+            headline: self.headline.clone(),
+            body_summary: format!("{} at {}", self.headline, self.price),
+            sentiment: self.sentiment,
+            sentiment_score: self.sentiment_score,
+            category: self.category,
+            confidence: self.confidence,
+        }
+    }
+
+    /// A quote for this event's symbol with a tight spread around `price`.
+    #[must_use]
+    pub fn to_quote(&self) -> Quote {
+        Quote {
+            symbol: self.symbol,
+            bid_price: self.price - 0.025,
+            ask_price: self.price + 0.025,
+            bid_size: 100,
+            ask_size: 100,
+            previous_close: Some(self.price),
+            timestamp: chrono::Utc::now(),
+        }
+    }
+}
+
+/// The seeded scenario the demo runs.
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    events: Vec<ScenarioEvent>,
+}
+
+impl Scenario {
+    /// Build a scenario from events, in order.
+    #[must_use]
+    pub fn new(events: Vec<ScenarioEvent>) -> Self {
+        Self { events }
+    }
+
+    /// The events, for the report.
+    #[must_use]
+    pub fn events(&self) -> &[ScenarioEvent] {
+        &self.events
+    }
+}
+
+/// The default demo: enough shape to show every branch of the decision path.
+///
+/// Two qualifying events priced so the order fits the risk cap (BUY and a fill),
+/// one noise event (NO-BUY on sentiment), and one qualifying event priced so the
+/// notional exceeds the cap — which shows the risk layer refusing an order the
+/// evaluator wanted. The `max_capital_per_trade` cap in `config/risk.toml` is
+/// what sets the boundary.
+#[must_use]
+pub fn default_scenario() -> Scenario {
+    Scenario::new(vec![
+        ScenarioEvent::qualifying(Symbol::AAPL, "Apple beats earnings expectations", 50.0),
+        ScenarioEvent::noise(Symbol::MSFT, "Microsoft mentions cloud in passing", 90.0),
+        ScenarioEvent::qualifying(Symbol::TSLA, "Tesla raises full-year guidance", 250.0),
+        ScenarioEvent::qualifying(Symbol::NVDA, "Nvidia wins new AI accelerator order", 85.0),
+    ])
+}
+
+/// One decision as it will be reported.
+#[derive(Clone, Debug)]
+pub struct DecisionLine {
+    /// The symbol the decision was about.
+    pub symbol: Symbol,
+    /// The stable reason code.
+    pub reason_code: String,
+    /// The detail that explains it.
+    pub detail: String,
+    /// Whether the evaluator decided to buy.
+    pub signal_buy: bool,
+    /// Whether an order was actually submitted for this event.
+    pub order_placed: bool,
+}
+
+/// One order as it will be reported.
+#[derive(Clone, Debug)]
+pub struct OrderLine {
+    pub symbol: Symbol,
+    pub side: OrderSide,
+    pub quantity: u32,
+    pub triggered_by: String,
+}
+
+/// One position as it will be reported.
+#[derive(Clone, Debug)]
+pub struct PositionLine {
+    pub symbol: Symbol,
+    pub quantity: u32,
+    /// The price the venue reported filling at (SS-19).
+    pub entry_price: f64,
+    /// The bid the position would be marked at, since a long is only worth what
+    /// someone will pay for it. Marking to mid would overstate it by half a
+    /// spread, which is the cost the venue already charged.
+    pub mark_price: f64,
+    /// The mid, shown beside the mark so the spread cost is visible.
+    pub last_mid: f64,
+}
+
+/// Latency percentiles for the spec §9 set, in microseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct LatencyLine {
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub samples: usize,
+}
+
+/// Everything the session report shows.
+#[derive(Clone, Debug)]
+pub struct SessionReport {
+    /// Which venue the run used.
+    pub venue: String,
+    /// Decisions in order, with reason codes.
+    pub decisions: Vec<DecisionLine>,
+    /// Orders submitted.
+    pub orders: Vec<OrderLine>,
+    /// Positions opened, marked to the last quote.
+    pub positions: Vec<PositionLine>,
+    /// Unrealised P&L, normalised into the base currency.
+    pub unrealised_pnl_base: f64,
+    /// The base currency the P&L is expressed in.
+    pub base_currency: String,
+    /// Latency percentiles, if any samples were taken.
+    pub latency: Option<LatencyLine>,
+}
+
+impl SessionReport {
+    /// Every decision carries a stable reason code.
+    ///
+    /// A NO-BUY with no reason is indistinguishable from a bug, which is why
+    /// this is an acceptance criterion and not a nicety.
+    #[must_use]
+    pub fn all_decisions_have_reason_codes(&self) -> bool {
+        !self.decisions.is_empty()
+            && self
+                .decisions
+                .iter()
+                .all(|d| !d.reason_code.trim().is_empty())
+    }
+}
+
+/// Run a seeded scenario through the real engine and collect the report.
+///
+/// # Errors
+///
+/// The second element is the engine's own result, so a caller can report on a
+/// failed session rather than losing what was decided before the failure.
+pub async fn run_scenario(
+    config: AppConfig,
+    scenario: &Scenario,
+) -> (SessionReport, Result<(), EngineError>) {
+    let news_events: Vec<NewsEvent> = scenario
+        .events
+        .iter()
+        .map(|event| event.to_news_event(Uuid::new_v4()))
+        .collect();
+    let quotes: Vec<Quote> = scenario
+        .events
+        .iter()
+        .map(ScenarioEvent::to_quote)
+        .collect();
+
+    let news_feed: std::sync::Arc<dyn crate::feeds::NewsFeed> =
+        std::sync::Arc::new(InMemoryNewsFeed::new("demo-news", news_events));
+    let quote_feed: std::sync::Arc<dyn crate::feeds::MarketDataFeed> =
+        std::sync::Arc::new(InMemoryQuoteFeed::new("demo-quotes", quotes));
+
+    let mut engine = Engine::new(config);
+    let venue = engine.broker_name().to_string();
+    let result = engine.run(news_feed, quote_feed).await;
+
+    // The audit trail is the record of what the engine decided and submitted.
+    let mut decisions = Vec::new();
+    let mut orders = Vec::new();
+    for record in engine.audit_records() {
+        match record {
+            AuditRecord::Decision {
+                event_id,
+                symbol,
+                reason_code,
+                detail,
+            } => decisions.push((event_id, symbol, reason_code, detail)),
+            AuditRecord::Order(order) => orders.push(order),
+            _ => {}
+        }
+    }
+
+    // A decision was acted on when an order was submitted for the *same event*.
+    // Matching on symbol alone would mis-assign when two events name one symbol.
+    let order_event_ids: Vec<String> = orders
+        .iter()
+        .map(|order| order.triggered_by.clone())
+        .collect();
+
+    let decision_lines: Vec<DecisionLine> = decisions
+        .into_iter()
+        .map(|(event_id, symbol, reason_code, detail)| {
+            let order_placed = order_event_ids.contains(&event_id.to_string());
+            DecisionLine {
+                symbol,
+                // A buy is signalled by the evaluator's own reason code. An order
+                // may still be declined downstream, which `order_placed` records
+                // separately rather than relabelling the decision.
+                signal_buy: reason_code == crate::strategy::ReasonCode::SignalOk.as_str(),
+                reason_code,
+                detail,
+                order_placed,
+            }
+        })
+        .collect();
+
+    let order_lines: Vec<OrderLine> = orders
+        .into_iter()
+        .map(|order| OrderLine {
+            symbol: order.symbol,
+            side: order.side,
+            quantity: order.quantity,
+            triggered_by: order.triggered_by,
+        })
+        .collect();
+
+    // Positions, marked at the bid: a long is worth only what someone will pay.
+    let mut positions = Vec::new();
+    for symbol in engine.position_tracker().symbols() {
+        let Some(position) = engine.position_tracker().get(symbol) else {
+            continue;
+        };
+        let Some(event) = scenario
+            .events
+            .iter()
+            .rev()
+            .find(|event| event.symbol == symbol)
+        else {
+            continue;
+        };
+        positions.push(PositionLine {
+            symbol,
+            quantity: position.quantity,
+            entry_price: position.avg_entry_price,
+            mark_price: event.to_quote().bid_price,
+            last_mid: event.price,
+        });
+    }
+
+    // Unrealised P&L, normalised into the base currency through the FX cache so
+    // a USD-denominated position is not compared to a DKK limit as if they were
+    // the same unit (SS-10).
+    let fx = engine.config().fx_cache().0;
+    let base_currency = fx.base().to_string();
+    let now = chrono::Utc::now();
+    let unrealised_pnl_base: f64 = positions
+        .iter()
+        .map(|position| {
+            let raw = (position.mark_price - position.entry_price) * f64::from(position.quantity);
+            let currency = engine
+                .config()
+                .instruments
+                .iter()
+                .find(|row| Symbol::from_registered(&row.symbol) == Some(position.symbol))
+                .and_then(|row| crate::venues::Currency::parse(&row.currency).ok())
+                .unwrap_or_else(|| fx.base().clone());
+            fx.to_base(raw, &currency, now).unwrap_or(raw)
+        })
+        .sum();
+
+    let (p50, p95, p99, samples) = engine.latency_percentiles();
+    let latency = p95.map(|p95_us| LatencyLine {
+        p50_us: p50.unwrap_or(0),
+        p95_us,
+        p99_us: p99.unwrap_or(0),
+        samples,
+    });
+
+    let report = SessionReport {
+        venue,
+        decisions: decision_lines,
+        orders: order_lines,
+        positions,
+        unrealised_pnl_base,
+        base_currency,
+        latency,
+    };
+
+    (report, result)
+}
+
+/// Render the report as text a human can read in one pass.
+#[must_use]
+pub fn render(report: &SessionReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== DEMO SESSION REPORT ===");
+    let _ = writeln!(out, "venue: {}", report.venue);
+
+    let _ = writeln!(out, "\n--- decisions ({}) ---", report.decisions.len());
+    if report.decisions.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    }
+    for decision in &report.decisions {
+        let verdict = if decision.signal_buy { "BUY" } else { "NO-BUY" };
+        let outcome = if !decision.signal_buy {
+            "no action (evaluator)".to_string()
+        } else if decision.order_placed {
+            "order placed".to_string()
+        } else {
+            // A buy signal with no order means a downstream gate refused it: the
+            // risk cap or the venue. The engine log carries which.
+            "no order (risk limit or venue declined — see engine log)".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "  {} {:<6} {}: {} -> {}",
+            decision.symbol, verdict, decision.reason_code, decision.detail, outcome
+        );
+    }
+
+    let _ = writeln!(out, "\n--- orders ({}) ---", report.orders.len());
+    for order in &report.orders {
+        let _ = writeln!(
+            out,
+            "  {} {:<4} {} shares {}",
+            order.symbol, order.side, order.quantity, order.triggered_by
+        );
+    }
+
+    let _ = writeln!(out, "\n--- positions ({}) ---", report.positions.len());
+    for position in &report.positions {
+        let _ = writeln!(
+            out,
+            "  {} LONG {} shares @ {} (bid {}, mid {})",
+            position.symbol,
+            position.quantity,
+            position.entry_price,
+            position.mark_price,
+            position.last_mid
+        );
+    }
+
+    let _ = writeln!(out, "\n--- P&L (unrealised, {}) ---", report.base_currency);
+    let _ = writeln!(
+        out,
+        "  {:+.2} {}",
+        report.unrealised_pnl_base, report.base_currency
+    );
+    let _ = writeln!(
+        out,
+        "  no position closes yet — exits do not submit orders (SS-21), so this is mark-to-market"
+    );
+    let _ = writeln!(
+        out,
+        "  a fresh long always starts negative here: the venue charged the spread and slippage on entry"
+    );
+
+    let _ = writeln!(out, "\n--- latency ---");
+    if let Some(latency) = report.latency {
+        let _ = writeln!(
+            out,
+            "  p50 {} us, p95 {} us, p99 {} us ({} samples)",
+            latency.p50_us, latency.p95_us, latency.p99_us, latency.samples
+        );
+    } else {
+        let _ = writeln!(out, "  no samples");
+    }
+
+    let _ = writeln!(out, "\n--- auditability ---");
+    let _ = writeln!(
+        out,
+        "  every decision carries a reason code: {}",
+        report.all_decisions_have_reason_codes()
+    );
+
+    out
+}

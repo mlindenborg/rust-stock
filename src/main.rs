@@ -47,6 +47,13 @@ async fn main() -> Result<()> {
     // Which venue the engine picked is logged by `Engine::new`, which is the only
     // place that knows. `enable_virtual_exchange` is read there, not here.
 
+    // Demo mode: one seeded scenario through the real engine, then a session
+    // report. This is the mode that shows the whole pipeline working without a
+    // network (SS-20).
+    if cli.sim {
+        return run_sim(config).await;
+    }
+
     // Capture-only mode: no engine, no orders, just capture + status report
     if cli.capture_only {
         return run_capture_only(config, cli.capture_duration_secs).await;
@@ -54,7 +61,7 @@ async fn main() -> Result<()> {
 
     let feed_config = config.feeds.clone();
     let replay = config.market_data_mode == MarketDataMode::Replay;
-    let engine = Engine::new(config);
+    let mut engine = Engine::new(config);
 
     let (news_feed, quote_feed): (Arc<dyn NewsFeed>, Arc<dyn MarketDataFeed>) = if replay {
         // SS-18: offline replay — no network, deterministic, fixture-driven.
@@ -107,6 +114,30 @@ async fn main() -> Result<()> {
 
     engine.run(news_feed, quote_feed).await?;
     Ok(())
+}
+
+/// Run the seeded demo scenario and print its session report (SS-20).
+async fn run_sim(config: AppConfig) -> Result<()> {
+    use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
+
+    tracing::info!("starting demo session (seeded scenario, in-memory feeds)");
+
+    let (report, outcome) = run_scenario(config, &default_scenario()).await;
+
+    print!("{}", render(&report));
+
+    match outcome {
+        Ok(()) => {
+            if report.all_decisions_have_reason_codes() {
+                Ok(())
+            } else {
+                // A decision without a reason code is not auditable, which is a
+                // real failure for this POC (spec §7).
+                bail!("session completed but some decisions carry no reason code");
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Run in capture-only mode: connect feeds, run capture layer, produce status report.
