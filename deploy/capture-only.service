@@ -1,0 +1,23 @@
+[Unit]
+Description=Rust News Trading POC — capture-only service (SS-15/SS-16)
+After=network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/opt/rust-news-trading-poc
+Environment=RUST_LOG=info
+Environment=TZ=UTC
+ExecStart=/opt/rust-news-trading-poc/rust-news-trading-poc --capture-only
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rust-news-capture
+TimeoutStartSec=30
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
