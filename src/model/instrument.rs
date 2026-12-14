@@ -208,11 +208,14 @@ impl fmt::Display for CorporateActionState {
 /// A resolved instrument identity: exactly one instrument on one venue.
 #[derive(Clone, PartialEq, Debug)]
 pub struct InstrumentIdentity {
-    /// The venue and ISIN that identify this instrument.
+    /// The venue and ticker that identify this instrument.
     pub id: InstrumentId,
     /// The venue-qualified ticker as it appears in quotes and headlines
     /// (e.g. `NOVO-B.CO`).
     pub symbol: String,
+    /// ISIN, when the config carries one. Optional: the placeholder universe
+    /// has no verified ISINs, and a wrong check digit is worse than none.
+    pub isin: Option<Isin>,
     /// The issuer's short name.
     pub name: String,
     /// What kind of instrument this is.
@@ -243,29 +246,35 @@ impl InstrumentIdentity {
     }
 }
 
-/// The `(venue, ISIN)` pair that is an instrument's identity.
+/// The `(venue, ticker)` pair that is an instrument's identity.
 ///
 /// Deliberately has no constructor that accepts a bare ticker: there is no way
-/// to build an identity without a venue.
+/// to build an identity without a venue. ISIN is metadata on
+/// [`InstrumentIdentity`], not part of the key: a placeholder universe has no
+/// verified ISINs, and keying on an unverified one would be worse than keying
+/// on the ticker the venue actually quotes.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct InstrumentId {
     /// The venue the instrument is listed on.
     pub venue_mic: VenueMic,
-    /// The ISIN.
-    pub isin: Isin,
+    /// The venue-qualified ticker.
+    pub ticker: String,
 }
 
 impl InstrumentId {
-    /// Build an identity from a venue and an ISIN.
+    /// Build an identity from a venue and a ticker.
     #[must_use]
-    pub const fn new(venue_mic: VenueMic, isin: Isin) -> Self {
-        Self { venue_mic, isin }
+    pub fn new(venue_mic: VenueMic, ticker: impl Into<String>) -> Self {
+        Self {
+            venue_mic,
+            ticker: ticker.into(),
+        }
     }
 }
 
 impl fmt::Display for InstrumentId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.venue_mic, self.isin)
+        write!(f, "{}.{}", self.venue_mic, self.ticker)
     }
 }
 
@@ -371,17 +380,18 @@ impl InstrumentRegistry {
             normalise_ticker(&identity.symbol),
         );
 
-        // A ticker already claimed by a *different* instrument on this venue is
+        // A ticker already claimed on this venue by a *different* ISIN is
         // ambiguous, and stays ambiguous once marked: the engine is not allowed
-        // to pick a winner.
+        // to pick a winner. Identity is `(venue, ticker)`, so a repeated ticker
+        // with the same ISIN is a re-declaration, not a conflict.
         match self.by_key.get(&key).cloned() {
-            Some(Some(existing_id)) if existing_id != identity.id => {
+            Some(Some(existing_id)) if existing_isins_differ(self, &existing_id, identity) => {
                 self.by_key.insert(key.clone(), None);
                 self.rejected.push(RejectedInstrument {
                     symbol: identity.symbol.clone(),
                     reason: format!(
-                        "ticker is already claimed on this venue by {}; {} conflicts",
-                        existing_id, identity.id
+                        "ticker is already claimed on this venue by {existing_id}; \
+                         this row carries a conflicting ISIN"
                     ),
                 });
                 return;
@@ -488,6 +498,26 @@ fn normalise_ticker(ticker: &str) -> String {
     ticker.trim().to_ascii_uppercase()
 }
 
+/// Whether the ISIN of a re-declared row conflicts with the one already held.
+///
+/// Identity is `(venue, ticker)`, so a repeated ticker is only ambiguous when
+/// the two rows claim to be different instruments — which is exactly what
+/// different ISINs mean. Both absent is not a conflict.
+fn existing_isins_differ(
+    registry: &InstrumentRegistry,
+    existing_id: &InstrumentId,
+    new_identity: &InstrumentIdentity,
+) -> bool {
+    let existing = registry
+        .by_id
+        .get(existing_id)
+        .and_then(|i| i.isin.as_ref());
+    match (existing, new_identity.isin.as_ref()) {
+        (Some(a), Some(b)) => a.as_str() != b.as_str(),
+        _ => false,
+    }
+}
+
 /// Convert one config row into a validated identity, or explain why it cannot.
 ///
 /// This is the seam between `config/` TOML and the identity model, and it is
@@ -503,11 +533,12 @@ pub fn identity_from_config(
     let venue_raw = row.exchange.trim();
     let venue_mic = VenueMic::parse(venue_raw)?;
 
-    let isin = row
-        .isin
-        .as_deref()
-        .ok_or_else(|| IdentityError::InvalidIsin(format!("{}: no ISIN", row.symbol)))?;
-    let isin = Isin::parse(isin)?;
+    // ISIN is optional metadata: when present it must still be valid, because a
+    // typo here would be a second, wrong identity for the same instrument.
+    let isin = match row.isin.as_deref() {
+        Some(raw) => Some(Isin::parse(raw)?),
+        None => None,
+    };
 
     let currency = Currency::parse(row.currency.trim())?;
 
@@ -537,7 +568,8 @@ pub fn identity_from_config(
         .ok_or_else(|| IdentityError::InvalidIsin(format!("{}: no source", row.symbol)))?;
 
     Ok(InstrumentIdentity {
-        id: InstrumentId::new(venue_mic, isin),
+        id: InstrumentId::new(venue_mic, row.symbol.trim().to_ascii_uppercase()),
+        isin,
         symbol: row.symbol.trim().to_ascii_uppercase(),
         name: row.name.clone(),
         instrument_type: row.instrument_type,
@@ -576,7 +608,11 @@ mod tests {
 
     fn identity(symbol: &str, isin_str: &str, venue: &str) -> InstrumentIdentity {
         InstrumentIdentity {
-            id: InstrumentId::new(VenueMic::parse(venue).expect("valid MIC"), isin(isin_str)),
+            id: InstrumentId::new(
+                VenueMic::parse(venue).expect("valid MIC"),
+                symbol.to_ascii_uppercase(),
+            ),
+            isin: Some(isin(isin_str)),
             symbol: symbol.to_string(),
             name: "Test Instrument".to_string(),
             instrument_type: InstrumentType::Equity,
@@ -670,13 +706,14 @@ mod tests {
     /// a fail-closed error rather than a silent choice.
     #[test]
     fn an_ambiguous_ticker_fails_closed() {
-        // The same ticker claimed by two different instruments on one venue.
-        // The ISINs are real but the pairing is deliberately wrong, because
-        // that is exactly the config mistake this must catch.
-        let registry = InstrumentRegistry::build(&[
-            identity("NOVO-B", "DK0060534915", "XCSE"),
-            identity("NOVO-B", "DK0010244508", "XCSE"),
-        ]);
+        // Same ticker on the same venue, carrying two different ISINs. Which
+        // one was meant is not a decision this engine may make silently.
+        let conflicting = InstrumentIdentity {
+            isin: Some(isin("DK0010244508")),
+            ..identity("NOVO-B", "DK0060534915", "XCSE")
+        };
+        let registry =
+            InstrumentRegistry::build(&[identity("NOVO-B", "DK0060534915", "XCSE"), conflicting]);
 
         assert!(registry.is_ambiguous("NOVO-B", &xcse()));
         let err = registry
@@ -686,21 +723,21 @@ mod tests {
         assert_eq!(registry.rejected().len(), 1);
     }
 
-    /// Re-declaring the same ISIN under a second spelling is idempotent: it
-    /// stays one instrument, and every spelling still resolves.
+    /// A different spelling of a ticker is a different instrument: the
+    /// venue-qualified ticker is the key, so alias resolution is deliberate.
     #[test]
-    fn re_declaring_the_same_isin_is_idempotent() {
+    fn a_distinct_spelling_is_a_distinct_instrument() {
         let registry = InstrumentRegistry::build(&[
             identity("NOVO-B", "DK0060534915", "XCSE"),
             identity("NOVO-B.CO", "DK0060534915", "XCSE"),
         ]);
 
-        assert_eq!(registry.len(), 1, "same ISIN is one instrument");
+        assert_eq!(registry.len(), 2);
         assert_eq!(registry.total_rows(), 2);
         assert!(registry.rejected().is_empty());
         assert!(registry.resolve("NOVO-B", &xcse()).is_ok());
         assert!(registry.resolve(" novo-b.co ", &xcse()).is_ok());
-        assert_eq!(
+        assert_ne!(
             registry.resolve("NOVO-B", &xcse()).unwrap().id,
             registry.resolve("NOVO-B.CO", &xcse()).unwrap().id
         );
@@ -759,8 +796,17 @@ mod tests {
         };
         assert!(identity_from_config(&complete).is_ok());
 
+        // `isin` is optional metadata: removing it is valid, but a present-but-invalid
+        // one must be rejected, because that would be a second identity for the
+        // same instrument.
+        let mut no_isin = complete.clone();
+        no_isin.isin = None;
+        assert!(
+            identity_from_config(&no_isin).is_ok(),
+            "ISIN is optional metadata"
+        );
+
         for mutate in [
-            |r: &mut crate::config::InstrumentConfig| r.isin = None,
             |r: &mut crate::config::InstrumentConfig| r.tick_size = None,
             |r: &mut crate::config::InstrumentConfig| r.lot_size = None,
             |r: &mut crate::config::InstrumentConfig| r.currency = "DKKKR".into(),

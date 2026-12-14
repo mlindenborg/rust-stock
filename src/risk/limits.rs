@@ -112,7 +112,7 @@ mod tests {
     fn order(quantity: u32) -> Order {
         Order {
             id: Uuid::new_v4(),
-            symbol: Symbol::AAPL,
+            symbol: Symbol("NOVO-B"),
             side: OrderSide::Buy,
             r#type: OrderType::Market,
             quantity,

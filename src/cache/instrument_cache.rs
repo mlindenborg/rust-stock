@@ -102,8 +102,8 @@ mod tests {
         InstrumentConfig {
             symbol: symbol.into(),
             name: format!("{symbol} Inc."),
-            exchange: "NASDAQ".into(),
-            currency: "USD".into(),
+            exchange: "XCSE".into(),
+            currency: "DKK".into(),
             isin: None,
             source: Some("test".into()),
             as_of: Some("2026-01-05T00:00:00Z".into()),
@@ -125,14 +125,14 @@ mod tests {
         let cache = InstrumentCache::new();
         assert!(cache.is_empty());
 
-        let loaded = cache.load(&[row("AAPL"), row("MSFT"), row("NOTATICKER")]);
+        let loaded = cache.load(&[row("NOVO-B"), row("DSV"), row("NOTATICKER")]);
         assert_eq!(loaded, 2);
         assert_eq!(cache.len(), 2);
-        assert_eq!(cache.symbols(), vec![Symbol::AAPL, Symbol::MSFT]);
+        assert_eq!(cache.symbols(), vec![Symbol("DSV"), Symbol("NOVO-B")]);
 
-        let info = cache.get(Symbol::AAPL).expect("AAPL must be cached");
-        assert_eq!(info.name, "AAPL Inc.");
-        assert_eq!(info.currency, "USD");
-        assert!(cache.get(Symbol::TSLA).is_none());
+        let info = cache.get(Symbol("NOVO-B")).expect("AAPL must be cached");
+        assert_eq!(info.name, "NOVO-B Inc.");
+        assert_eq!(info.currency, "DKK");
+        assert!(cache.get(Symbol("ORSTED")).is_none());
     }
 }

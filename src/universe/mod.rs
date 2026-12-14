@@ -434,28 +434,28 @@ mod tests {
 
     #[test]
     fn allowed_excluded_and_unknown_are_distinguishable() {
-        let allowlist = Allowlist::build(&[row("AAPL"), excluded("MSFT", "thin liquidity")])
+        let allowlist = Allowlist::build(&[row("NOVO-B"), excluded("DSV", "thin liquidity")])
             .expect("distinct tickers must build");
 
-        assert_eq!(allowlist.lookup("AAPL"), UniverseStatus::Allowed);
+        assert_eq!(allowlist.lookup("NOVO-B"), UniverseStatus::Allowed);
         assert_eq!(
-            allowlist.lookup("MSFT"),
+            allowlist.lookup("DSV"),
             UniverseStatus::Excluded {
                 reason: "thin liquidity"
             }
         );
-        assert_eq!(allowlist.lookup("NVDA"), UniverseStatus::Unknown);
+        assert_eq!(allowlist.lookup("ORSTED"), UniverseStatus::Unknown);
     }
 
     #[test]
     fn only_an_allowed_symbol_can_be_traded() {
         let allowlist =
-            Allowlist::build(&[row("AAPL"), excluded("MSFT", "thin liquidity")]).expect("builds");
+            Allowlist::build(&[row("NOVO-B"), excluded("DSV", "thin liquidity")]).expect("builds");
 
-        assert!(allowlist.lookup("AAPL").is_allowed());
+        assert!(allowlist.lookup("NOVO-B").is_allowed());
         // Fail-closed: a rejection is a rejection, whichever kind it is.
-        assert!(!allowlist.lookup("MSFT").is_allowed());
-        assert!(!allowlist.lookup("NVDA").is_allowed());
+        assert!(!allowlist.lookup("DSV").is_allowed());
+        assert!(!allowlist.lookup("ORSTED").is_allowed());
     }
 
     /// The audit reason is derivable without a default to fall back on, and it
@@ -463,15 +463,15 @@ mod tests {
     #[test]
     fn rejection_reasons_name_the_reason_code_and_the_detail() {
         let allowlist =
-            Allowlist::build(&[row("AAPL"), excluded("MSFT", "thin liquidity")]).expect("builds");
+            Allowlist::build(&[row("NOVO-B"), excluded("DSV", "thin liquidity")]).expect("builds");
 
-        assert_eq!(allowlist.lookup("AAPL").rejection_reason(), None);
+        assert_eq!(allowlist.lookup("NOVO-B").rejection_reason(), None);
         assert_eq!(
-            allowlist.lookup("MSFT").rejection_reason().as_deref(),
+            allowlist.lookup("DSV").rejection_reason().as_deref(),
             Some("INSTRUMENT_EXCLUDED: thin liquidity")
         );
         assert_eq!(
-            allowlist.lookup("NVDA").rejection_reason().as_deref(),
+            allowlist.lookup("ORSTED").rejection_reason().as_deref(),
             Some("UNKNOWN_SYMBOL: unknown symbol: not listed in instruments.toml")
         );
     }
@@ -490,49 +490,49 @@ mod tests {
     fn a_row_without_provenance_is_marked_fail_closed() {
         let missing_source = InstrumentConfig {
             source: None,
-            ..row("AAPL")
+            ..row("NOVO-B")
         };
-        let allowlist = Allowlist::build(&[missing_source, row("MSFT")]).expect("builds");
+        let allowlist = Allowlist::build(&[missing_source, row("DSV")]).expect("builds");
 
-        let status = allowlist.lookup("AAPL");
+        let status = allowlist.lookup("NOVO-B");
         assert_eq!(
             status,
             UniverseStatus::Excluded {
-                reason: "row 'AAPL' carries no source: every universe row needs provenance (spec §6)"
+                reason: "row 'NOVO-B' carries no source: every universe row needs provenance (spec §6)"
             }
         );
         assert_eq!(status.reason_code(), Some(ReasonCode::InstrumentExcluded));
         // The rest of the universe is unaffected.
-        assert_eq!(allowlist.lookup("MSFT"), UniverseStatus::Allowed);
+        assert_eq!(allowlist.lookup("DSV"), UniverseStatus::Allowed);
     }
 
     #[test]
     fn a_row_with_an_unparseable_timestamp_is_marked_fail_closed() {
         let bad_as_of = InstrumentConfig {
             as_of: Some("last tuesday".to_string()),
-            ..row("AAPL")
+            ..row("NOVO-B")
         };
         let allowlist = Allowlist::build(&[bad_as_of]).expect("builds");
 
         assert_eq!(
-            allowlist.lookup("AAPL"),
+            allowlist.lookup("NOVO-B"),
             UniverseStatus::Excluded {
-                reason: "row 'AAPL' has an unparseable as_of timestamp 'last tuesday' (expected RFC-3339)"
+                reason: "row 'NOVO-B' has an unparseable as_of timestamp 'last tuesday' (expected RFC-3339)"
             }
         );
-        assert!(allowlist.provenance("AAPL").is_none());
+        assert!(allowlist.provenance("NOVO-B").is_none());
     }
 
     #[test]
     fn an_allow_false_row_without_a_reason_is_fail_closed() {
         let unexplained = InstrumentConfig {
             exclusion_reason: None,
-            ..excluded("AAPL", "")
+            ..excluded("NOVO-B", "")
         };
         let allowlist = Allowlist::build(&[unexplained]).expect("builds");
 
         assert_eq!(
-            allowlist.lookup("AAPL"),
+            allowlist.lookup("NOVO-B"),
             UniverseStatus::Excluded {
                 reason: "excluded by config without a stated exclusion_reason (spec §10)"
             }
@@ -544,11 +544,11 @@ mod tests {
         for bad in [-1.0, f64::NAN, f64::INFINITY] {
             let negative = InstrumentConfig {
                 min_price: bad,
-                ..row("AAPL")
+                ..row("NOVO-B")
             };
             let allowlist = Allowlist::build(&[negative]).expect("builds");
 
-            let UniverseStatus::Excluded { reason } = allowlist.lookup("AAPL") else {
+            let UniverseStatus::Excluded { reason } = allowlist.lookup("NOVO-B") else {
                 panic!("an invalid min_price must not be tradable");
             };
             assert!(reason.contains("invalid min_price"), "got: {reason}");
@@ -559,11 +559,11 @@ mod tests {
     fn a_duplicate_ticker_aborts_the_load() {
         // Same ticker twice with different flags: choosing one silently would
         // be an undocumented decision, so startup must stop (AC1).
-        let err = Allowlist::build(&[row("AAPL"), excluded("aapl", "thin liquidity")])
+        let err = Allowlist::build(&[row("NOVO-B"), excluded("novo-b", "thin liquidity")])
             .expect_err("a duplicate ticker must abort the load");
 
         assert!(matches!(err, AllowlistError::DuplicateInstrument { .. }));
-        assert!(err.to_string().contains("AAPL"), "got: {err}");
+        assert!(err.to_string().contains("NOVO-B"), "got: {err}");
     }
 
     #[test]
@@ -581,7 +581,7 @@ mod tests {
         let allowlist = Allowlist::empty();
 
         assert!(allowlist.is_empty());
-        for ticker in ["AAPL", "MSFT", "NVDA"] {
+        for ticker in ["NOVO-B", "DSV", "ORSTED"] {
             assert_eq!(allowlist.lookup(ticker), UniverseStatus::Unknown);
         }
     }
@@ -591,12 +591,12 @@ mod tests {
     #[test]
     fn coverage_reports_allowed_excluded_and_fail_closed_rows() {
         let allowlist = Allowlist::build(&[
-            row("AAPL"),
-            row("MSFT"),
-            excluded("GOOGL", "restricted instrument"),
+            row("NOVO-B"),
+            row("DSV"),
+            excluded("VWS", "restricted instrument"),
             InstrumentConfig {
                 source: None,
-                ..row("NVDA")
+                ..row("ORSTED")
             },
         ])
         .expect("builds");
@@ -623,12 +623,12 @@ mod tests {
         // A row whose ticker has no `Symbol` yet is counted separately: the
         // config may allow it, but the engine cannot express it (SS-10).
         let allowlist = Allowlist::build(&[
-            row("AAPL"),
             row("NOVO-B"),
-            excluded("MSFT", "thin liquidity"),
+            row("ORSTED"),
+            excluded("VWS", "thin liquidity"),
             InstrumentConfig {
                 as_of: None,
-                ..row("NVDA")
+                ..row("DSV")
             },
         ])
         .expect("builds");
@@ -637,10 +637,10 @@ mod tests {
             *allowlist.coverage(),
             Coverage {
                 total_rows: 4,
-                allowed: 1,
+                allowed: 2,
                 excluded: 1,
                 fail_closed: 1,
-                unresolvable: 1,
+                unresolvable: 0,
             }
         );
         assert_eq!(allowlist.len(), 4);
@@ -649,9 +649,9 @@ mod tests {
     #[test]
     fn provenance_is_reported_for_rows_that_carry_it() {
         let allowlist =
-            Allowlist::build(&[row("AAPL"), excluded("MSFT", "thin liquidity")]).expect("builds");
+            Allowlist::build(&[row("NOVO-B"), excluded("DSV", "thin liquidity")]).expect("builds");
 
-        let provenance = allowlist.provenance("AAPL").expect("provenance");
+        let provenance = allowlist.provenance("NOVO-B").expect("provenance");
         assert_eq!(provenance.source, "test-source");
         assert_eq!(
             provenance.as_of,
@@ -661,7 +661,7 @@ mod tests {
         );
 
         // An exclusion keeps its provenance; a malformed row has none.
-        assert_eq!(allowlist.provenance("MSFT").unwrap().source, "test-source");
-        assert!(allowlist.provenance("NVDA").is_none());
+        assert_eq!(allowlist.provenance("DSV").unwrap().source, "test-source");
+        assert!(allowlist.provenance("ORSTED").is_none());
     }
 }

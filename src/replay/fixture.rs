@@ -250,13 +250,13 @@ mod tests {
         let fixture = parse_fixture(jsonl).unwrap();
         assert_eq!(fixture.metadata.name, "test");
         assert_eq!(fixture.events.len(), 1);
-        assert_eq!(fixture.events[0].event.symbol, crate::model::Symbol::AAPL);
+        assert_eq!(fixture.events[0].event.symbol, crate::model::Symbol("NOVO-B"));
         assert_eq!(fixture.events[0].expected_decision, Some("SIGNAL_OK: test".to_string()));
     }
     
     #[test]
     fn fixture_builder_works() {
-        let event = crate::feeds::news::NewsEventBuilder::new(crate::model::Symbol::AAPL, "Test event")
+        let event = crate::feeds::news::NewsEventBuilder::new(crate::model::Symbol("NOVO-B"), "Test event")
             .category(crate::model::NewsCategory::Earnings)
             .sentiment(crate::model::Sentiment::Positive, 0.8)
             .confidence(0.9)
@@ -273,7 +273,7 @@ mod tests {
     
     #[test]
     fn jsonl_roundtrip() {
-        let event = crate::feeds::news::NewsEventBuilder::new(crate::model::Symbol::AAPL, "Roundtrip test")
+        let event = crate::feeds::news::NewsEventBuilder::new(crate::model::Symbol("NOVO-B"), "Roundtrip test")
             .category(crate::model::NewsCategory::Earnings)
             .sentiment(crate::model::Sentiment::Positive, 0.8)
             .confidence(0.9)
@@ -290,6 +290,6 @@ mod tests {
         
         let parsed = parse_fixture(&jsonl).unwrap();
         assert_eq!(parsed.events.len(), 1);
-        assert_eq!(parsed.events[0].event.symbol, crate::model::Symbol::AAPL);
+        assert_eq!(parsed.events[0].event.symbol, crate::model::Symbol("NOVO-B"));
     }
 }

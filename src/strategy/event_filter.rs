@@ -89,7 +89,7 @@ mod tests {
     use crate::model::Symbol;
 
     fn event(category: NewsCategory, score: f64, confidence: f64) -> NewsEvent {
-        NewsEventBuilder::new(Symbol::AAPL, "Apple reports quarterly earnings")
+        NewsEventBuilder::new(Symbol("NOVO-B"), "Apple reports quarterly earnings")
             .category(category)
             .sentiment(Sentiment::Positive, score)
             .confidence(confidence)
@@ -112,7 +112,7 @@ mod tests {
         );
         assert_eq!(
             filter.reject_reason(
-                &NewsEventBuilder::new(Symbol::AAPL, "h")
+                &NewsEventBuilder::new(Symbol("NOVO-B"), "h")
                     .sentiment(Sentiment::Neutral, 0.0)
                     .confidence(0.99)
                     .build()

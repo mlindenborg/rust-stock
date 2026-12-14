@@ -104,12 +104,30 @@ impl MarketDataFeed for HttpQuoteFeed {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
 
-            // Build URL with symbols query parameter
+            // Build the URL with a properly named `symbols` query parameter.
+            // Formatting it by hand produced `...?=AAPL,MSFT` — a nameless
+            // parameter the server silently ignores — which is the kind of bug
+            // that only shows up against a real endpoint.
             let mut poll_url = url.clone();
             if !symbols.is_empty() {
-                let sym_param = symbols.join(",");
-                let sep = if poll_url.contains('?') { "&" } else { "?" };
-                poll_url = format!("{}={}{}", poll_url, sep, sym_param);
+                match reqwest::Url::parse(&poll_url) {
+                    Ok(mut parsed) => {
+                        {
+                            let mut pairs = parsed.query_pairs_mut();
+                            pairs.append_pair("symbols", &symbols.join(","));
+                        }
+                        poll_url = parsed.to_string();
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            feed = %feed_name,
+                            url = %poll_url,
+                            error = %e,
+                            "invalid quote feed URL; cannot subscribe to symbols"
+                        );
+                        return;
+                    }
+                }
             }
 
             loop {
@@ -148,16 +166,23 @@ impl MarketDataFeed for HttpQuoteFeed {
                     }
                 };
 
-                let quotes = match parse_quote_response(quote_response) {
+                let parsed = match parse_quote_response(quote_response) {
                     Ok(q) => q,
                     Err(e) => {
                         tracing::warn!(feed = %feed_name, error = %e, "failed to parse quotes");
                         continue;
                     }
                 };
+                if !parsed.failures.is_empty() {
+                    tracing::warn!(
+                        feed = %feed_name,
+                        failed = parsed.failures.len(),
+                        "some quotes were rejected"
+                    );
+                }
 
                 // Send quotes to engine
-                for quote in quotes {
+                for quote in parsed.quotes {
                     if quote_tx.send(quote).await.is_err() {
                         tracing::info!(feed = %feed_name, "engine quote channel closed, stopping feed");
                         return;
@@ -228,31 +253,44 @@ struct QuoteApiQuote {
     ask_size: u32,
     #[serde(default)]
     previous_close: Option<f64>,
-    #[serde(with = "chrono::serde::ts_seconds")]
+    /// Milliseconds since the epoch, matching the news feed''s precision:
+    #[serde(with = "chrono::serde::ts_milliseconds")]
     timestamp: DateTime<Utc>,
 }
 
-/// Parse the provider's quote JSON response into [`Quote`]s.
+/// The outcome of parsing one quote response.
+#[derive(Clone, Debug, Default)]
+pub struct ParsedQuotes {
+    /// Quotes that parsed.
+    pub quotes: Vec<Quote>,
+    /// Reasons quotes were rejected, one per failure.
+    pub failures: Vec<String>,
+}
+
+/// Parse the provider's quote JSON response into [`Quote`]s, per quote.
 ///
 /// The trade response (`parse_trade_response`) was removed in the 2026-12-13
 /// codebase audit: it was `#[allow(dead_code)]` and labelled "stubbed for future
 /// use", i.e. code for a caller that does not exist. Add it with the trade feed
 /// that needs it.
-fn parse_quote_response(response: QuoteApiResponse) -> Result<Vec<Quote>, QuoteFeedError> {
-    let mut quotes = Vec::new();
+///
+/// A quote with an unknown symbol costs that quote only, so the rest of the
+/// batch still reaches the engine.
+fn parse_quote_response(response: QuoteApiResponse) -> Result<ParsedQuotes, QuoteFeedError> {
+    let mut parsed = ParsedQuotes::default();
     for q in response.quotes {
-        let symbol = q.symbol.parse().map_err(|e| {
-            QuoteFeedError::Connection(format!("unknown symbol {}: {}", q.symbol, e))
-        })?;
-        quotes.push(Quote {
-            symbol,
-            bid_price: q.bid,
-            ask_price: q.ask,
-            bid_size: q.bid_size,
-            ask_size: q.ask_size,
-            previous_close: q.previous_close,
-            timestamp: q.timestamp,
-        });
+        match q.symbol.parse() {
+            Ok(symbol) => parsed.quotes.push(Quote {
+                symbol,
+                bid_price: q.bid,
+                ask_price: q.ask,
+                bid_size: q.bid_size,
+                ask_size: q.ask_size,
+                previous_close: q.previous_close,
+                timestamp: q.timestamp,
+            }),
+            Err(e) => parsed.failures.push(format!("{}: {e}", q.symbol)),
+        }
     }
-    Ok(quotes)
+    Ok(parsed)
 }

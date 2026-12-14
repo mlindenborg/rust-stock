@@ -109,7 +109,7 @@ mod tests {
 
     fn position(entry: f64, age_secs: i64) -> Position {
         Position {
-            symbol: Symbol::AAPL,
+            symbol: Symbol("NOVO-B"),
             side: OrderSide::Buy,
             quantity: 10,
             avg_entry_price: entry,
@@ -143,21 +143,21 @@ mod tests {
         );
 
         // 10% below entry -> stop loss
-        let down = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 90.0);
+        let down = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 90.0);
         assert_eq!(
             manager.should_exit(&position(100.0, 10), Some(&down), &Utc::now()),
             Some(ExitReason::StopLoss)
         );
 
         // 10% above entry -> take profit
-        let up = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 110.0);
+        let up = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 110.0);
         assert_eq!(
             manager.should_exit(&position(100.0, 10), Some(&up), &Utc::now()),
             Some(ExitReason::TakeProfit)
         );
 
         // 1% move is inside both bands
-        let flat = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 101.0);
+        let flat = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 101.0);
         assert_eq!(
             manager.should_exit(&position(100.0, 10), Some(&flat), &Utc::now()),
             None
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn holding_time_outranks_price_rules() {
         let manager = ExitManager::holding_time_only(300).with_stop_loss_pct(2.0);
-        let crashing = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 1.0);
+        let crashing = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 1.0);
         assert_eq!(
             manager.should_exit(&position(100.0, 400), Some(&crashing), &Utc::now()),
             Some(ExitReason::MaxHoldingTime)

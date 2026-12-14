@@ -37,7 +37,7 @@ fn process_one_event() -> ProcessedEvent {
     let received_wall = wall_now_ms();
     let mut stages = StageTimer::new(received_at);
 
-    let event = NewsEventBuilder::new(Symbol::AAPL, "Apple beats on services revenue in Q4")
+    let event = NewsEventBuilder::new(Symbol("NOVO-B"), "Apple beats on services revenue in Q4")
         .category(NewsCategory::Earnings)
         .sentiment(Sentiment::Positive, 0.82)
         .confidence(0.95)

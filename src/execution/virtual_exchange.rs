@@ -660,15 +660,15 @@ mod tests {
         };
         let first = VirtualExchange::new(config.clone());
         let second = VirtualExchange::new(config);
-        first.set_price(Symbol::AAPL, 200.0);
-        second.set_price(Symbol::AAPL, 200.0);
+        first.set_price(Symbol("NOVO-B"), 200.0);
+        second.set_price(Symbol("NOVO-B"), 200.0);
 
         let a = first
-            .submit_order(&market_order(Symbol::AAPL, 100))
+            .submit_order(&market_order(Symbol("NOVO-B"), 100))
             .await
             .expect("fills");
         let b = second
-            .submit_order(&market_order(Symbol::AAPL, 100))
+            .submit_order(&market_order(Symbol("NOVO-B"), 100))
             .await
             .expect("fills");
 
@@ -689,16 +689,16 @@ mod tests {
                 halt_probability: 0.0,
                 ..VirtualExchangeConfig::default()
             });
-            sim.set_price(Symbol::AAPL, 100.0);
+            sim.set_price(Symbol("NOVO-B"), 100.0);
 
             let ack = sim
-                .submit_order(&market_order(Symbol::AAPL, 10))
+                .submit_order(&market_order(Symbol("NOVO-B"), 10))
                 .await
                 .expect("fills");
             let direction = sim
-                .last_direction(Symbol::AAPL)
+                .last_direction(Symbol("NOVO-B"))
                 .expect("a reaction happened");
-            let price = sim.price(Symbol::AAPL).expect("price");
+            let price = sim.price(Symbol("NOVO-B")).expect("price");
 
             if direction == ReactionDirection::Up {
                 assert!((price - 105.0).abs() < 1e-9, "seed {seed} gave {price}");
@@ -720,10 +720,10 @@ mod tests {
             halt_probability: 0.0,
             ..VirtualExchangeConfig::default()
         });
-        sim.set_price(Symbol::AAPL, 200.0);
+        sim.set_price(Symbol("NOVO-B"), 200.0);
 
         let ack = sim
-            .submit_order(&market_order(Symbol::AAPL, 100))
+            .submit_order(&market_order(Symbol("NOVO-B"), 100))
             .await
             .expect("fills");
 
@@ -743,11 +743,11 @@ mod tests {
             halt_probability: 0.0,
             ..VirtualExchangeConfig::default()
         });
-        sim.set_price(Symbol::AAPL, 200.0);
+        sim.set_price(Symbol("NOVO-B"), 200.0);
 
         // A buy limit far below the market: never reached.
         let ack = sim
-            .submit_order(&buy_limit(Symbol::AAPL, 100.0))
+            .submit_order(&buy_limit(Symbol("NOVO-B"), 100.0))
             .await
             .expect("submits");
 
@@ -765,15 +765,15 @@ mod tests {
             halt_probability: 0.0,
             ..VirtualExchangeConfig::default()
         });
-        sim.set_price(Symbol::AAPL, 200.0);
+        sim.set_price(Symbol("NOVO-B"), 200.0);
 
         let resting = sim
-            .submit_order(&buy_limit(Symbol::AAPL, 150.0))
+            .submit_order(&buy_limit(Symbol("NOVO-B"), 150.0))
             .await
             .expect("submits");
         assert_eq!(resting.filled_quantity, 0);
 
-        sim.set_price(Symbol::AAPL, 150.0);
+        sim.set_price(Symbol("NOVO-B"), 150.0);
         let fills = sim.advance(Utc::now() + chrono::Duration::seconds(1));
 
         assert_eq!(fills.len(), 1);
@@ -789,21 +789,21 @@ mod tests {
             halt_window_ms: 10_000,
             ..VirtualExchangeConfig::default()
         });
-        sim.set_price(Symbol::AAPL, 200.0);
+        sim.set_price(Symbol("NOVO-B"), 200.0);
         let now = Utc::now();
 
         // The first order triggers the halt.
         let _ = sim
-            .submit_order(&market_order(Symbol::AAPL, 10))
+            .submit_order(&market_order(Symbol("NOVO-B"), 10))
             .await
             .expect("fills");
         assert!(
-            sim.is_halted(Symbol::AAPL, now),
+            sim.is_halted(Symbol("NOVO-B"), now),
             "the halt starts immediately"
         );
 
         let rejected = sim
-            .submit_order(&market_order(Symbol::AAPL, 10))
+            .submit_order(&market_order(Symbol("NOVO-B"), 10))
             .await
             .expect("answers");
         assert!(!rejected.accepted);
@@ -812,9 +812,9 @@ mod tests {
 
         // Past the window the symbol trades again.
         let later = now + chrono::Duration::seconds(11);
-        assert!(!sim.is_halted(Symbol::AAPL, later));
+        assert!(!sim.is_halted(Symbol("NOVO-B"), later));
         let after = sim
-            .submit_order(&market_order(Symbol::AAPL, 10))
+            .submit_order(&market_order(Symbol("NOVO-B"), 10))
             .await
             .expect("answers");
         assert!(after.accepted);
@@ -827,8 +827,8 @@ mod tests {
             halt_probability: 0.0,
             ..VirtualExchangeConfig::default()
         });
-        sim.set_price(Symbol::AAPL, 200.0);
-        let order = market_order(Symbol::AAPL, 100);
+        sim.set_price(Symbol("NOVO-B"), 200.0);
+        let order = market_order(Symbol("NOVO-B"), 100);
 
         let first = sim.submit_order(&order).await.expect("fills");
         let second = sim.submit_order(&order).await.expect("answers");
@@ -844,7 +844,7 @@ mod tests {
     async fn an_order_without_a_seeded_price_is_refused() {
         let sim = VirtualExchange::default();
         let ack = sim
-            .submit_order(&market_order(Symbol::AAPL, 10))
+            .submit_order(&market_order(Symbol("NOVO-B"), 10))
             .await
             .expect("answers");
 
@@ -914,6 +914,6 @@ mod tests {
             let _guard = sim.state.lock().expect("lock");
             panic!("poison it");
         }));
-        assert!(sim.is_halted(Symbol::AAPL, now), "unknown means halted");
+        assert!(sim.is_halted(Symbol("NOVO-B"), now), "unknown means halted");
     }
 }

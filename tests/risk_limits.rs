@@ -13,7 +13,7 @@ use rust_news_trading_poc::{Order, OrderSide, OrderType, Position, Quote, Symbol
 fn order(quantity: u32) -> Order {
     Order {
         id: Uuid::new_v4(),
-        symbol: Symbol::AAPL,
+        symbol: Symbol("NOVO-B"),
         side: OrderSide::Buy,
         r#type: OrderType::Market,
         quantity,
@@ -65,7 +65,7 @@ fn pre_trade_checks_block_wide_and_stale_quotes() {
     let policy =
         PreTradePolicy::from_config(&rust_news_trading_poc::config::PreTradeConfig::default());
 
-    let good = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 200.0);
+    let good = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 200.0);
     assert_eq!(policy.check(&good, &Utc::now()), Ok(()));
 
     let wide = Quote {
@@ -127,7 +127,7 @@ fn the_exit_policy_respects_the_holding_target() {
 
 fn position(age_secs: i64) -> Position {
     Position {
-        symbol: Symbol::AAPL,
+        symbol: Symbol("NOVO-B"),
         side: OrderSide::Buy,
         quantity: 10,
         avg_entry_price: 100.0,
