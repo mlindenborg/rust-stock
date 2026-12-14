@@ -63,3 +63,15 @@ news_keywords = [
 max_spread_pct = 0.5             # skip if bid/ask spread exceeds this % of mid
 max_quote_age_ms = 500           # skip if the quote is staler than this
 min_fill_ratio = 0.8             # paper fills below this ratio are treated as rejects
+
+# Scoring backend and per-event deadline (SS-25).
+#
+# `backend` names the backend to score with: `rules` is the deterministic
+# baseline and the only one implemented. Selecting `encoder` or `llm` before it
+# exists refuses to start rather than silently degrading to another backend.
+# `deadline_ms` is the per-event budget the stage enforces; a timeout or an
+# error becomes a fail-closed NO-BUY, so it is a safety budget, not a tuning
+# knob.
+[scorer]
+backend = "rules"
+deadline_ms = 25

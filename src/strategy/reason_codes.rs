@@ -25,6 +25,10 @@ pub enum ReasonCode {
     BrokerRejected,
     UnknownSymbol,
     InstrumentExcluded,
+    /// The scoring stage could not answer within the event's deadline (SS-25).
+    ScorerTimeout,
+    /// The scoring backend returned an error rather than a score (SS-25).
+    ScorerError,
 }
 
 impl ReasonCode {
@@ -47,6 +51,8 @@ impl ReasonCode {
             Self::BrokerRejected => "BROKER_REJECTED",
             Self::UnknownSymbol => "UNKNOWN_SYMBOL",
             Self::InstrumentExcluded => "INSTRUMENT_EXCLUDED",
+            Self::ScorerTimeout => "SCORER_TIMEOUT",
+            Self::ScorerError => "SCORER_ERROR",
         }
     }
 
@@ -97,6 +103,8 @@ mod tests {
             ReasonCode::BrokerRejected,
             ReasonCode::UnknownSymbol,
             ReasonCode::InstrumentExcluded,
+            ReasonCode::ScorerTimeout,
+            ReasonCode::ScorerError,
         ] {
             assert_eq!(code.to_string(), code.as_str());
         }

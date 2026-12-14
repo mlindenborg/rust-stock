@@ -11,7 +11,9 @@
 //! at build time). This version is recorded on every `Decision` and `Order`
 //! so that replay can reproduce the exact configuration that produced a result.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -157,6 +159,95 @@ impl Default for PreTradeConfig {
             max_spread_pct: 0.5,
             max_quote_age_ms: 500,
             min_fill_ratio: 0.8,
+        }
+    }
+}
+
+/// Which scoring backend the engine asks for (SS-25).
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScorerBackend {
+    /// The deterministic gates. Always available; the baseline and fallback.
+    #[default]
+    Rules,
+    /// The distilled encoder. Not implemented yet (L7).
+    Encoder,
+    /// The local LLM. Not implemented yet (L10).
+    Llm,
+}
+
+impl ScorerBackend {
+    /// The stable name used in config and logs.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Encoder => "encoder",
+            Self::Llm => "llm",
+        }
+    }
+}
+
+impl fmt::Display for ScorerBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `[scorer]` config section (SS-25).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScorerConfig {
+    /// Which backend to score with. Defaults to `rules`.
+    #[serde(default)]
+    pub backend: ScorerBackend,
+    /// Per-event deadline in milliseconds.
+    #[serde(default = "default_scorer_deadline_ms")]
+    pub deadline_ms: u64,
+}
+
+fn default_scorer_deadline_ms() -> u64 {
+    25
+}
+
+impl Default for ScorerConfig {
+    fn default() -> Self {
+        Self {
+            backend: ScorerBackend::Rules,
+            deadline_ms: default_scorer_deadline_ms(),
+        }
+    }
+}
+
+impl ScorerConfig {
+    /// The per-event deadline as a [`Duration`].
+    ///
+    /// A zero is clamped to 1 ms rather than rejected: a 0 ms `Duration` makes
+    /// `timeout` return before the backend runs at all, which would look like a
+    /// broken backend rather than a mis-configured budget.
+    #[must_use]
+    pub fn deadline(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms.max(1))
+    }
+
+    /// Validate the section at startup.
+    ///
+    /// A backend named in config but not built yet must refuse to start rather
+    /// than silently degrade to a different one — the operator asked for `llm`
+    /// and must be told it is not there (SS-25 AC2).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first rule that fails, naming the field.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.deadline_ms == 0 {
+            return Err("deadline_ms must be positive".to_string());
+        }
+        match self.backend {
+            ScorerBackend::Rules => Ok(()),
+            ScorerBackend::Encoder | ScorerBackend::Llm => Err(format!(
+                "scorer backend '{}' is not implemented yet (L7/L10)",
+                self.backend.as_str()
+            )),
         }
     }
 }
@@ -393,6 +484,9 @@ pub struct AppConfig {
     pub risk: RiskConfig,
     #[serde(default)]
     pub pre_trade: PreTradeConfig,
+    /// Scoring backend and per-event deadline (SS-25).
+    #[serde(default)]
+    pub scorer: ScorerConfig,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
     #[serde(default)]
@@ -453,6 +547,7 @@ impl Default for AppConfig {
             },
             risk: RiskConfig::default(),
             pre_trade: PreTradeConfig::default(),
+            scorer: ScorerConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             latency_targets: LatencyTargets::default(),
             news_keywords: vec![],
@@ -704,6 +799,13 @@ impl AppConfig {
         // that were never checked (SS-10).
         self.venue_registry()?;
 
+        // 7. The scoring section must name a backend that exists. Selecting
+        // `encoder` or `llm` before it is built refuses to start rather than
+        // silently degrading to another backend (SS-25 AC2).
+        if let Err(reason) = self.scorer.validate() {
+            return Err(ConfigValidationError::InvalidScorerConfig { reason });
+        }
+
         Ok(())
     }
 
@@ -854,6 +956,9 @@ pub enum ConfigValidationError {
     /// The universe could not be built (SS-8).
     #[error(transparent)]
     Universe(#[from] crate::universe::AllowlistError),
+    /// The `[scorer]` section is invalid (SS-25).
+    #[error("invalid scorer configuration: {reason}")]
+    InvalidScorerConfig { reason: String },
 }
 
 fn default_news_polling_interval_ms() -> u64 {
@@ -948,6 +1053,70 @@ mod tests {
             instruments,
             ..AppConfig::default()
         }
+    }
+
+    /// AC2: the default section is valid, so existing configs keep starting.
+    #[test]
+    fn the_default_scorer_section_is_valid() {
+        ScorerConfig::default()
+            .validate()
+            .expect("the defaults must be a usable configuration");
+    }
+
+    /// AC2: selecting a backend that does not exist refuses to start rather
+    /// than silently degrading to another one.
+    #[test]
+    fn selecting_an_unimplemented_backend_is_refused() {
+        for backend in [ScorerBackend::Encoder, ScorerBackend::Llm] {
+            let config = ScorerConfig {
+                backend,
+                ..ScorerConfig::default()
+            };
+            let err = config
+                .validate()
+                .expect_err("an unimplemented backend must be refused");
+            assert!(
+                err.contains(config.backend.as_str()),
+                "the error must name the backend: {err}"
+            );
+        }
+    }
+
+    /// AC2: the refusal reaches startup through `AppConfig::validate`, so a bad
+    /// section cannot be loaded by any caller that skips the section check.
+    #[test]
+    fn an_unimplemented_backend_aborts_config_validation() {
+        let config = AppConfig {
+            scorer: ScorerConfig {
+                backend: ScorerBackend::Llm,
+                ..ScorerConfig::default()
+            },
+            ..AppConfig::default()
+        };
+
+        let err = config
+            .validate()
+            .expect_err("an unimplemented backend must abort startup");
+        assert!(
+            matches!(err, ConfigValidationError::InvalidScorerConfig { .. }),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("llm"), "got: {err}");
+    }
+
+    /// A zero deadline is refused at start-up, and the accessor clamps it to 1 ms
+    /// rather than 0. A 0 ms `Duration` makes `timeout` return before the
+    /// backend runs at all, which would look like a broken backend.
+    #[test]
+    fn a_zero_deadline_is_refused_and_clamped() {
+        // `validate` refuses a zero so start-up fails loudly; `deadline()` would
+        // otherwise clamp it to 1 ms and the system would look broken instead.
+        let config = ScorerConfig {
+            deadline_ms: 0,
+            ..ScorerConfig::default()
+        };
+        assert!(config.validate().is_err());
+        assert_eq!(config.deadline(), Duration::from_millis(1));
     }
 
     /// AC1: an ambiguous universe aborts startup. Config validation is the
