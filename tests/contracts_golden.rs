@@ -149,8 +149,14 @@ fn a_score_without_versions_is_unusable() {
         event_id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
             .expect("valid uuid"),
         instrument_id: briefing.instrument_id.clone(),
+        symbol: rust_news_trading_poc::model::Symbol::from_registered("NOVO-B")
+            .expect("registered symbol"),
         headline: "Novo Nordisk beats on insulin volumes in Q3".to_string(),
         lead_text: "Adjusted EPS rose 12% year on year.".to_string(),
+        category: rust_news_trading_poc::model::NewsCategory::Earnings,
+        sentiment: rust_news_trading_poc::model::Sentiment::Positive,
+        sentiment_score: 0.8,
+        confidence: 0.9,
         t_recv_mono: std::time::Duration::from_micros(1_234),
         briefing_hash: "sha256:9f86d081884c7d65".to_string(),
     };

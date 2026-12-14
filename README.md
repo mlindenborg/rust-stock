@@ -218,6 +218,8 @@ rust-stock/
 | D4 | `Engine` is generic over nothing — it owns a `PaperBroker` | Later epics introduce the provider adapter; the seam (`execution::Broker`) already exists. |
 | D5 | `config/instruments.toml`'s `exchange` column is the venue column | SS-8 shipped it as the venue MIC before SS-10 landed. SS-10's identity is `(venue, ISIN)`, so the column now holds a MIC (`XCSE`) and a separate `venue` column would duplicate it. |
 | D6 | Venue session clocks use a fixed UTC offset, not an IANA time zone | This POC runs EU venues with one offset each, so DST transitions are not modelled. Every venue's session times are **placeholders** in `config/venues.toml` pending verification against the venue's published trading-hours spec, which ADR 001 did not record. Correct them before live use. |
+| D7 | `ScoringStage` scores one event at a time | SS-25 lands the queue, the per-event deadline and the fail-closed path — the seam — but one worker means a slow inference still delays the event behind it in the queue. Per-ticker isolation is SS-22's (20+ simultaneous events) job. The stage is not wired into `src/engine.rs`; that is T6's. |
+| D8 | `RulesScorer` reports `p_edge` 0/1, `expected_net_bps` 0 and `event_type: Other` | It reports the deterministic gates' verdict, not a probability or a forecast, and it does not classify event types — telling a guidance cut from a guidance raise is what the learned backends are for. Inventing any of the three here would turn a threshold into a return estimate. |
 
 ## Dependencies
 

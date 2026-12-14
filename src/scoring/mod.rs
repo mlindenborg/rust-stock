@@ -16,5 +16,9 @@
 //! cannot finish in time returns [`ScoreOutcome::Timeout`] instead of blocking.
 
 pub mod contracts;
+pub mod scorer;
+pub mod stage;
 
 pub use contracts::{Score, ScoreError, ScoreOutcome, ScoreRequest};
+pub use scorer::{RulesScorer, Scorer};
+pub use stage::{ScoringStage, StageConfig, StageError, refusal_reason};

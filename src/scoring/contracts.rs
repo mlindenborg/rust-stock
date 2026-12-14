@@ -16,26 +16,48 @@
 use std::fmt;
 use std::time::Duration;
 
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::briefing::EventType;
+use crate::model::NewsCategory;
+use crate::model::NewsEvent;
+use crate::model::Sentiment;
+use crate::model::Symbol;
 use crate::model::instrument::InstrumentId;
 
 /// One event to score.
 ///
-/// `headline` and `lead_text` carry only what the model is allowed to read: the
+/// `headline` and `lead_text` carry only what any model is allowed to read: the
 /// headline and the first sentence. The rest of an article never enters the hot
 /// path.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+///
+/// `sentiment`, `sentiment_score` and `confidence` are the provider's own
+/// inputs, carried verbatim. They are what the deterministic gates consume
+/// today, which makes [`crate::scoring::RulesScorer`] an exact baseline of
+/// current behaviour. A learned backend (L7/L10) must not lean on them: that
+/// dependency is the leakage the scoring epic exists to remove (addendum 2
+/// §2.11).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoreRequest {
     pub event_id: Uuid,
     pub instrument_id: InstrumentId,
+    /// The venue-qualified ticker the event is about (spec §2).
+    pub symbol: Symbol,
     pub headline: String,
     /// First sentence only. May be empty when a provider ships headline-only.
     pub lead_text: String,
+    /// The event class the provider assigned.
+    pub category: NewsCategory,
+    /// The direction the provider attached to this event.
+    pub sentiment: Sentiment,
+    /// The provider's signed sentiment strength, in `[-1.0, 1.0]`.
+    pub sentiment_score: f64,
+    /// The provider's confidence in its own classification, in `[0.0, 1.0]`.
+    pub confidence: f64,
     /// Monotonic receive stamp from the feed read (SS-5 wall/mono clock pair).
     pub t_recv_mono: Duration,
     /// Hash of the `CompanyBriefing` this request is scored against.
@@ -50,6 +72,43 @@ impl ScoreRequest {
             self.headline.clone()
         } else {
             format!("{}\n{}", self.headline, self.lead_text)
+        }
+    }
+
+    /// The event as the news feed would have delivered it.
+    ///
+    /// The bridge from a score request back to the domain event the
+    /// deterministic gates consume, so `RulesScorer` reports the evaluator's
+    /// verdict instead of re-deriving it from the same inputs two ways.
+    ///
+    /// The provider values are passed straight through: the request carries
+    /// them, and re-deriving a direction from the headline would be a second,
+    /// disagreeing classifier.
+    ///
+    /// `category` stays the provider's coarse [`NewsCategory`]. The finer
+    /// [`EventType`] vocabulary is deliberately **not** derived here: telling a
+    /// guidance cut from a guidance raise is a classification problem, and
+    /// guessing it from keywords would put a second, disagreeing classifier in
+    /// the hot path. A backend that cannot classify reports
+    /// [`EventType::Other`], which the briefing contract already treats as
+    /// "no usable history" rather than as a real class.
+    #[must_use]
+    pub fn to_news_event(&self) -> NewsEvent {
+        NewsEvent {
+            id: self.event_id,
+            symbol: self.symbol,
+            // The feed's own `published_at` is not carried on the request: the
+            // monotonic stamp is what the hot path has, and the gates that read
+            // the wall clock are the engine's, not the scorer's.
+            published_at: DateTime::UNIX_EPOCH
+                + chrono::Duration::milliseconds(self.t_recv_mono.as_millis() as i64),
+            source: "scoring".into(),
+            headline: self.headline.clone(),
+            body_summary: self.lead_text.clone(),
+            sentiment: self.sentiment,
+            sentiment_score: self.sentiment_score,
+            category: self.category,
+            confidence: self.confidence,
         }
     }
 }
@@ -208,8 +267,13 @@ mod tests {
         ScoreRequest {
             event_id: event_id(),
             instrument_id: identity(),
+            symbol: crate::model::Symbol::from_registered("NOVO-B").expect("registered symbol"),
             headline: "Novo Nordisk beats on insulin volumes in Q3".to_string(),
             lead_text: "Adjusted EPS rose 12% year on year.".to_string(),
+            category: crate::model::NewsCategory::Earnings,
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.8,
+            confidence: 0.9,
             t_recv_mono: Duration::from_micros(1_234),
             briefing_hash: "sha256:9f86d081884c7d65".to_string(),
         }
