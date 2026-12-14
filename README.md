@@ -326,6 +326,45 @@ An order must clear, in order: `strategy::Evaluator` → `risk::RiskLimits`
 `execution::OrderManager` → `execution::idempotency` (a retry cannot double-fill)
 → `risk::CircuitBreaker` (three consecutive venue failures open a 60-second stop).
 
+## Audit and latency instrumentation
+
+### What the audit store is, and is not
+
+Audit rows go to an **in-memory** ring that is drained by a background thread
+(`src/persistence/writer.rs`). A slow sink cannot slow the decision path — that
+is proven by a test that wedges the sink with a condvar and then times 1,000
+`record` calls.
+
+Two things this does **not** give you, stated here rather than implied:
+
+- **Nothing survives a restart.** The audit trail is lost when the process exits.
+- **Queue overflow is counted, not silent.** The ring evicts its oldest row when
+  full and increments a counter, so a capacity problem is observable.
+
+`SqliteAuditWriter` exists as a 473-line file that has **never compiled** — it is
+not declared in `persistence/mod.rs` and `sqlx` is not a dependency. It is
+reference material. Wiring it or deleting it is [SS-57](https://pintle.atlassian.net/browse/SS-57);
+until then, treat "durable audit store" as unbuilt.
+
+### How latency percentiles are computed
+
+`hdrhistogram`, one per pipeline segment plus one for the end-to-end total
+(`src/telemetry/metrics.rs`). Two properties that matter:
+
+- **Percentiles describe the whole session, not a recent window.** The previous
+  design re-sorted a `Vec` on every query and described only the last N events,
+  so a slow hour was forgotten as soon as the ring filled. A test asserts this
+  directly and fails if the semantics are rolled back.
+- **Each segment is reported on its own.** `segment_report()` returns p50/p95/p99
+  per stage, so a slow broker cannot hide inside a healthy end-to-end total.
+  This is the shape handover 2 §5.3 asks for.
+
+Three segments are missing and the gaps are recorded rather than papered over:
+`event_age` needs `t_provider`, which only exists once T3 stamps at socket read;
+`scorer` needs the scoring stage wired into the engine, which is T6; and the
+`SubmitToAck`/`AckToFill` pair stays unobserved in paper mode, where fills are
+synchronous.
+
 ## Tests
 
 Unit tests live next to the code they cover. Integration tests are in `tests/`:
