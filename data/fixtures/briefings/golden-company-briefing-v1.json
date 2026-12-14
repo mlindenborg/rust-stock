@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "instrument_id": {
+    "venue_mic": "XCSE",
+    "isin": "DK0060336014"
+  },
+  "isin": "DK0060336014",
+  "as_of": "2026-12-14T06:00:00Z",
+  "facts": {
+    "atr_pct_20d": 1.42,
+    "avg_spread_bps": 6.5,
+    "adv_usd": 412000000.0,
+    "liquidity_tier": "a",
+    "market_cap_tier": "large",
+    "days_to_next_earnings": 41
+  },
+  "reaction_stats": {
+    "earnings_beat": {
+      "n": 24,
+      "median_net_bps_5m": 18.4,
+      "p25": -4.0,
+      "p75": 41.0
+    },
+    "guidance_raise": {
+      "n": 31,
+      "median_net_bps_5m": 9.6,
+      "p25": -1.5,
+      "p75": 27.0
+    },
+    "buyback": {
+      "n": 6,
+      "median_net_bps_5m": 3.1,
+      "p25": -8.0,
+      "p75": 12.0
+    }
+  },
+  "text": {
+    "business_summary": "Global healthcare company producing insulin, diabetes devices and obesity therapies.",
+    "recent_events": [
+      "Q3 results beat on insulin volumes.",
+      "Obesity drug readout met its primary endpoint."
+    ],
+    "known_risks": [
+      "US pricing pressure and formulary renegotiation."
+    ],
+    "guidance_state": "Full-year outlook narrowed to constant currency growth."
+  },
+  "provenance": {
+    "source_doc_ids": [
+      "doc-2026-11-05-interim-report",
+      "doc-2026-11-12-obesity-readout"
+    ],
+    "crunch_model": "offline-cruncher@1.0.0",
+    "crunch_prompt_version": "v1",
+    "code_version": "ss26-local"
+  }
+}

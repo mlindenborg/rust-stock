@@ -247,7 +247,12 @@ impl InstrumentIdentity {
 ///
 /// Deliberately has no constructor that accepts a bare ticker: there is no way
 /// to build an identity without a venue.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+/// A resolved instrument identity: exactly one instrument on one venue.
+///
+/// Serializes as `{"venue_mic":"XCSE","isin":"DK0060336014"}`. The serde derives
+/// exist so this type can appear inside versioned JSON contracts — the
+/// [`crate::briefing::CompanyBriefing`] of SS-26 carries it as its identity.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct InstrumentId {
     /// The venue the instrument is listed on.
     pub venue_mic: VenueMic,
