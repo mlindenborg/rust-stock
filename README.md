@@ -337,6 +337,27 @@ Unit tests live next to the code they cover. Integration tests are in `tests/`:
 | `risk_limits.rs` | Every hard cap, pre-trade rejection, and the circuit breaker trip/recover cycle. |
 | `broker_paper.rs` | The full paper path: quote → order → position, with deterministic fills. |
 
+### The FX fixture bound
+
+`config/fx.toml` carries observed-once **placeholder** rates. They are not a
+live feed, and they are never refreshed, so `max_rate_age_secs` there is a
+property of the fixture rather than of real FX data.
+
+It is deliberately wide — 30 days — and `tests/instrument_identity.rs`
+pins it inside a window of one week to one year. Leaving that window in either
+direction fails the test on purpose:
+
+- **Too tight**, the shipped config fails closed mid-review for a reason no
+  reviewer can act on. That was the original defect: a 25-hour bound on a rate
+  observed once, written alongside a test that passed `Utc::now()`, made
+  `cargo test` red on the base branch from the day after it was committed.
+- **Too loose**, and the staleness gate is switched off for the shipped config
+  entirely, with nothing to notice.
+
+The gate itself is tested in `src/fx/mod.rs` with a properly injected clock,
+where a clock past the bound must fail closed. The real FX feed that lands with
+SS-2 replaces this with minutes and deletes that test.
+
 ## Status against SS-6
 
 SS-6 asks for the repo skeleton, the pinned toolchain, the §11 layout, the core
