@@ -123,6 +123,14 @@ fn a_second_venue_makes_the_same_ticker_a_different_instrument() {
 
 /// AC2, on the shipped FX config: notional is converted into base currency and
 /// each conversion records the rate's as-of timestamp.
+///
+/// The clock is read **off the shipped rates** rather than off the wall. This
+/// test's subject is the conversion, not the freshness of a fixture: an earlier
+/// revision passed `chrono::Utc::now()` against a 25-hour bound on rates that are
+/// observed once and never refreshed, which turned the test into a time bomb —
+/// green the day it was written, red permanently after, with nothing actionable
+/// for whoever ran it. Staleness *semantics* are tested in `src/fx/mod.rs` with a
+/// properly injected clock.
 #[test]
 fn the_shipped_fx_config_converts_notional_into_base_currency() {
     let config = load();
@@ -135,20 +143,78 @@ fn the_shipped_fx_config_converts_notional_into_base_currency() {
         "this POC trades from a Danish account"
     );
 
-    let now = chrono::Utc::now();
-    let eur = cache
-        .to_base(1_000.0, &"EUR".parse().expect("valid currency"), now)
+    let eur = "EUR".parse().expect("valid currency");
+    let rate = cache.rate(&eur).expect("EUR rate must be held");
+    // One minute after the rate was observed: inside the fixture bound.
+    let now = rate.as_of + chrono::Duration::minutes(1);
+
+    let dkk = cache
+        .to_base(1_000.0, &eur, now)
         .expect("EUR must convert into DKK");
 
     // 1000 EUR at the configured placeholder rate of 7.46.
-    assert!((eur - 7_460.0).abs() < 1e-6, "got {eur}");
+    assert!((dkk - 7_460.0).abs() < 1e-6, "got {dkk}");
 
     // The rate used is recorded, with its own as-of and source.
-    let rate = cache
-        .rate(&"EUR".parse().expect("valid currency"))
-        .expect("EUR rate must be held");
     assert_eq!(rate.source, "placeholder-eur-dkk");
-    assert!(!cache.is_stale(&"EUR".parse().expect("valid currency"), now));
+    assert!(!cache.is_stale(&eur, now));
+    assert!(
+        cache.all_fresh(now),
+        "the shipped fixture must be usable as shipped"
+    );
+}
+
+/// The fixture bound sits inside a **window on purpose**, and leaving that
+/// window in either direction must be a visible decision (SS-56).
+///
+/// `config/fx.toml` carries observed-once placeholder rates that are never
+/// refreshed. A tight `max_rate_age_secs` on such a fixture makes the shipped
+/// config fail closed mid-review for no reason a reviewer can act on — that was
+/// the original defect. A *huge* one is the opposite failure: it disables the
+/// staleness gate for the shipped config entirely, and nothing would notice.
+///
+/// So this test pins both ends. The lower bound is a week (the gap between
+/// touches of a fixture nobody refreshes); the upper bound is a year (anything
+/// beyond that is not an age limit, it is the gate switched off). The real FX feed
+/// that lands with SS-2 replaces this with minutes and deletes this test.
+///
+/// The second half stops the first from being a rubber stamp: the bound is only
+/// meaningful if it can still be exceeded, so a clock past it must fail closed.
+#[test]
+fn the_shipped_fx_fixture_bound_sits_inside_its_window() {
+    use std::time::Duration;
+
+    let config = load();
+    let (cache, _coverage) = config.fx_cache();
+    let bound = cache.max_age();
+
+    let min = Duration::from_secs(7 * 24 * 3_600);
+    let max = Duration::from_secs(365 * 24 * 3_600);
+    assert!(
+        bound >= min && bound <= max,
+        "the bound is {}s; it must sit between a week ({min:?}) and a year ({max:?}). \
+         Below a week the shipped config expires mid-review; above a year the \
+         staleness gate is switched off for it.",
+        bound.as_secs()
+    );
+
+    // The bound can still be exceeded, so tightening or loosening it is a real
+    // change and not an empty assertion.
+    let eur = "EUR".parse().expect("valid currency");
+    let rate = cache.rate(&eur).expect("EUR rate must be held");
+    let past = rate.as_of + bound + Duration::from_secs(1);
+
+    assert!(
+        cache.is_stale(&eur, past),
+        "a clock past the bound must be stale, or the bound means nothing"
+    );
+    assert!(
+        matches!(
+            cache.to_base(1_000.0, &eur, past),
+            Err(FxError::StaleRate { .. })
+        ),
+        "a stale rate must fail closed"
+    );
 }
 
 /// A malformed venue profile must stop the process: config validation is the

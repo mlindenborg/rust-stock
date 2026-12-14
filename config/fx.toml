@@ -15,7 +15,8 @@
 #
 # `max_rate_age_secs` is the oldest a rate may be and still be usable. A rate
 # past it is stale, and converting through it fails closed rather than sizing a
-# position at an exchange rate that no longer holds.
+# position at an exchange rate that no longer holds. The gate itself is tested
+# in `src/fx/mod.rs` with an injected clock, where it is properly deterministic.
 #
 # ## These rates are placeholders
 #
@@ -25,31 +26,47 @@
 # overnight pipeline is where rates get refreshed. Until then, a conversion will
 # succeed or fail on these numbers as configured.
 #
-# Round the age generously: rates here are observed once, not continuously.
+# ## Why the bound below is 30 days and not 25 hours (SS-56)
+#
+# An earlier revision set `max_rate_age_secs = 2592000` and then wrote a test
+# that passed `Utc::now()`. The test passed the day it was written and failed
+# permanently the next day: with a 25-hour bound on a rate observed once and
+# never refreshed, the fixture expires on its own. That made `cargo test` red on
+# the base branch for no reason a reviewer could act on.
+#
+# Rates here are **observed once**, so the honest bound for this fixture is one
+# that does not expire between reviews. 30 days is that number. It is a property
+# of the *fixture*, not a statement about how stale a real FX rate may be — the
+# real feed that lands with SS-2 tightens this to minutes, and
+# `tests/instrument_identity.rs::the_shipped_fx_fixture_bound_is_deliberately_generous`
+# fails if someone tightens it here by accident.
+#
+# The `as_of` values below are refreshed whenever the fixture is touched. They
+# are not meant to be live.
 [fx]
 base_currency = "DKK"
-max_rate_age_secs = 90000
+max_rate_age_secs = 2592000
 
 [[fx.rates]]
 currency = "EUR"
 rate = 7.46
-as_of = "2026-12-13T08:00:00Z"
+as_of = "2026-12-14T08:00:00Z"
 source = "placeholder-eur-dkk"
 
 [[fx.rates]]
 currency = "USD"
 rate = 6.32
-as_of = "2026-12-13T08:00:00Z"
+as_of = "2026-12-14T08:00:00Z"
 source = "placeholder-usd-dkk"
 
 [[fx.rates]]
 currency = "SEK"
 rate = 0.66
-as_of = "2026-12-13T08:00:00Z"
+as_of = "2026-12-14T08:00:00Z"
 source = "placeholder-sek-dkk"
 
 [[fx.rates]]
 currency = "ISK"
 rate = 0.046
-as_of = "2026-12-13T08:00:00Z"
+as_of = "2026-12-14T08:00:00Z"
 source = "placeholder-isk-dkk"
