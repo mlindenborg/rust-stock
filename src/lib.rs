@@ -22,6 +22,8 @@
 //! | [`venues`] | Venue profiles: MIC, sessions, tick and lot-size rules (SS-10) |
 //! | [`fx`] | FX rates into the base currency, with staleness (SS-10) |
 //! | [`cache`] | Instrument reference data and precomputed feature snapshots |
+//! | [`briefing`] | Versioned point-in-timestamp `CompanyBriefing` contract (SS-26) |
+//! | [`scoring`] | Score request/outcome contract across the scoring seam (SS-26) |
 //! | [`strategy`] | Symbol resolution, event qualification, deterministic evaluation |
 //! | [`risk`] | Hard sizing limits, pre-trade market checks, circuit breaker |
 //! | [`execution`] | Broker and provider-adapter seams, order tracking, idempotency |
@@ -35,6 +37,7 @@
 //!
 //! See `README.md` for deviations from spec §11.
 
+pub mod briefing;
 pub mod cache;
 pub mod capture;
 pub mod clock;
@@ -48,6 +51,8 @@ pub mod model;
 pub mod persistence;
 pub mod positions;
 pub mod risk;
+/// Scoring contract: what crosses the scoring boundary (SS-26).
+pub mod scoring;
 /// One-shot demo run mode and its session report (SS-20).
 pub mod sim;
 pub mod strategy;
@@ -57,6 +62,7 @@ pub mod universe;
 /// Venue profiles: MIC, sessions, tick and lot-size rules (SS-10).
 pub mod venues;
 
+pub use briefing::{CompanyBriefing, EventType, MAX_BRIEFING_TOKENS, SCHEMA_VERSION};
 pub use config::{AppConfig, CliConfig, ConfigValidationError, TradingMode};
 pub use engine::Engine;
 pub use execution::{Broker, PaperBroker, VirtualExchange, VirtualExchangeConfig};
@@ -67,6 +73,7 @@ pub use model::{
     KNOWN_SYMBOLS, NewsCategory, NewsEvent, Order, OrderSide, OrderStatus, OrderType, Position,
     Quote, RuleDecision, Sentiment, Symbol,
 };
+pub use scoring::{Score, ScoreOutcome, ScoreRequest};
 pub use strategy::Evaluator;
 pub use telemetry::metric_registry::{
     DECISION_TO_ORDER_SUBMIT_MS, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,

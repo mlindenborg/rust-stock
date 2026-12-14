@@ -253,7 +253,11 @@ impl InstrumentIdentity {
 /// [`InstrumentIdentity`], not part of the key: a placeholder universe has no
 /// verified ISINs, and keying on an unverified one would be worse than keying
 /// on the ticker the venue actually quotes.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+///
+/// Serializes as `{"venue_mic":"XCSE","ticker":"NOVO-B"}`. The serde derives
+/// exist so this type can appear inside versioned JSON contracts — the
+/// [`crate::briefing::CompanyBriefing`] of SS-26 carries it as its identity.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct InstrumentId {
     /// The venue the instrument is listed on.
     pub venue_mic: VenueMic,
