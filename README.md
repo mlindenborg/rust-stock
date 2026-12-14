@@ -126,6 +126,59 @@ Every run prints the same session report: each event's decision with its stable
 reason code, the orders placed, the positions opened and marked to the bid, and
 unrealised P&L normalised into DKK.
 
+## Inspect a briefing
+
+The scoring architecture is built on a belief that is easy to state and hard to
+verify: **every number a decision rests on is computed by code, never by a
+model, and every statistic carries its sample size.** `--briefing` renders the
+briefing so you can check that claim rather than take it on trust.
+
+```bash
+# Both instruments in the committed history fixture, as of now.
+cargo run --release -- --briefing data/fixtures/briefings/history_novo_b.jsonl \
+  --as-of 2026-12-14T06:00:00Z
+
+# One instrument.
+cargo run --release -- --briefing data/fixtures/briefings/history_novo_b.jsonl \
+  --as-of 2026-12-14T06:00:00Z --briefing-instrument XCSE.NOVO-B
+```
+
+It runs offline: no engine, no feeds, no broker, no orders. `--as-of` is the
+point — the briefing shown is the one that **existed at that instant**, not the
+one that exists now. Change the instant and the briefing changes with it:
+
+```bash
+# Two days earlier. Six earnings observations instead of twelve, no quoted
+# spread yet (the fixture's first quote is stamped 2026-12-13T15:30), and 48
+# days to earnings instead of 41.
+cargo run --release -- --briefing data/fixtures/briefings/history_novo_b.jsonl \
+  --as-of 2026-12-07T00:00:00Z
+```
+
+What the render makes visible, and why each part is there:
+
+- **`FACTS (computed by code, not by a model)`** — ATR, spread, ADV and the two
+  tiers. The label is in the output, not a comment, because the distinction is
+  the thing a reader needs.
+- **`n=` on every reaction entry, with `LOW CONFIDENCE` when `n < 30`** — a
+  percentile built from two observations is flagged, never hidden.
+- **`PROVENANCE`** — which model wrote the text, which prompt version, and which
+  code version computed the numbers. `--briefing` renders `NOT-AVAILABLE: L4 owns
+  the text-crunch pipeline` for the text fields, because nothing fills them yet.
+  An empty text block must not read as "a model wrote nothing".
+- A **version seal** per briefing, derived from the content that matters rather
+  than read from a stored field, so it cannot go stale.
+
+The committed fixture carries two instruments on purpose: a liquid large cap and
+a thin small cap. The small cap's reaction history is below the confidence
+threshold, so the low-confidence path is exercised by a real render rather than
+only described.
+
+**Text fields are empty until L4 lands.** This is a viewer, not a generator — it
+displays what the pipeline stored. The offline crunch pipeline that writes
+`business_summary`, `recent_events`, `known_risks` and `guidance_state` is
+[SS-28](https://pintle.atlassian.net/browse/SS-28), blocked on owner decision D7.
+
 ### What a healthy run shows
 
 The decision, order and position lines are deterministic and are what a
@@ -220,6 +273,8 @@ rust-stock/
 | D6 | Venue session clocks use a fixed UTC offset, not an IANA time zone | This POC runs EU venues with one offset each, so DST transitions are not modelled. Every venue's session times are **placeholders** in `config/venues.toml` pending verification against the venue's published trading-hours spec, which ADR 001 did not record. Correct them before live use. |
 | D7 | `ScoringStage` scores one event at a time | SS-25 lands the queue, the per-event deadline and the fail-closed path — the seam — but one worker means a slow inference still delays the event behind it in the queue. Per-ticker isolation is SS-22's (20+ simultaneous events) job. The stage is not wired into `src/engine.rs`; that is T6's. |
 | D8 | `RulesScorer` reports `p_edge` 0/1, `expected_net_bps` 0 and `event_type: Other` | It reports the deterministic gates' verdict, not a probability or a forecast, and it does not classify event types — telling a guidance cut from a guidance raise is what the learned backends are for. Inventing any of the three here would turn a threshold into a return estimate. |
+| D9 | The briefing viewer renders **no text** fields | `src/briefing/view.rs` (SS-42) displays `BriefingText` and its `source_doc_ids` when they exist, but nothing fills them yet: that is L4's offline crunch pipeline, which is blocked on owner decision D7. The viewer labels the gap `NOT-AVAILABLE: L4 owns the text-crunch pipeline` in the provenance block rather than rendering an empty field as if a model had written it. |
+| D10 | `--briefing` is a CLI flag, not a web page | W6 renders briefings from a committed JSONL history fixture, offline. The web surface is W1–W3, which need T6 (decision decoupled from execution) and T11 (metrics rewrite) first. Same rendering code serves both; only the transport differs. |
 
 ## Dependencies
 
