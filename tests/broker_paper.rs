@@ -24,7 +24,7 @@ async fn buy(order: Order) -> (bool, PaperBroker) {
 async fn a_well_formed_order_is_accepted_and_priced() {
     let order = Order {
         id: Uuid::new_v4(),
-        symbol: Symbol::AAPL,
+        symbol: Symbol("NOVO-B"),
         side: OrderSide::Buy,
         r#type: OrderType::Limit { limit_price: 195.5 },
         quantity: 10,
@@ -35,19 +35,22 @@ async fn a_well_formed_order_is_accepted_and_priced() {
     let (accepted, broker) = buy(order.clone()).await;
     assert!(accepted);
 
-    // 5bp of slippage on a 195.50 limit is ~0.098.
+    // P1-7: slippage is adverse, but a limit fill may never exceed its own
+    // limit. The raw slippage on a 195.50 limit would be ~195.59775, which
+    // is above the limit, so it is clamped rather than paid.
     let fill = broker.fill_price(&order, 195.50);
     assert!(
-        (fill - 195.59775).abs() < 1e-6,
-        "unexpected fill price {fill}"
+        (fill - 195.50).abs() < 1e-6,
+        "a buy limit must not fill above itself, got {fill}"
     );
+    assert!(fill <= 195.50, "limit violated: {fill}");
 }
 
 #[tokio::test]
 async fn a_zero_quantity_order_is_not_accepted() {
     let order = Order {
         id: Uuid::new_v4(),
-        symbol: Symbol::MSFT,
+        symbol: Symbol("DSV"),
         side: OrderSide::Buy,
         r#type: OrderType::Market,
         quantity: 0,
@@ -73,7 +76,7 @@ async fn the_paper_broker_fills_are_deterministic_for_the_same_inputs() {
     let broker = PaperBroker::new("paper");
     let order = Order {
         id: Uuid::new_v4(),
-        symbol: Symbol::NVDA,
+        symbol: Symbol("CARL-B"),
         side: OrderSide::Buy,
         r#type: OrderType::Market,
         quantity: 5,
@@ -89,7 +92,7 @@ async fn the_paper_broker_fills_are_deterministic_for_the_same_inputs() {
 async fn a_position_moves_notionally_with_the_fill() {
     // End-to-end: quote -> order -> position, all paper. This is the shape of the
     // integration test the broker epic keeps regressing against.
-    let quote: Quote = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 200.0);
+    let quote: Quote = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 200.0);
     let broker = PaperBroker::new("paper");
 
     let order = Order {
@@ -129,10 +132,12 @@ async fn a_position_moves_notionally_with_the_fill() {
         triggered_by: "test".into(),
     });
 
-    assert_eq!(tracker.get(Symbol::AAPL).map(|p| p.quantity), Some(10));
-    assert_eq!(tracker.symbols(), vec![Symbol::AAPL]);
+    assert_eq!(tracker.get(Symbol("NOVO-B")).map(|p| p.quantity), Some(10));
+    assert_eq!(tracker.symbols(), vec![Symbol("NOVO-B")]);
 
-    let closed = tracker.close(Symbol::AAPL).expect("position must be open");
+    let closed = tracker
+        .close(Symbol("NOVO-B"))
+        .expect("position must be open");
     assert!((closed.avg_entry_price - entry).abs() < f64::EPSILON);
     assert!(tracker.is_empty());
 }

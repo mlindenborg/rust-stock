@@ -79,17 +79,18 @@ async fn every_decision_is_labelled_with_a_reason_code() {
     let noise = report
         .decisions
         .iter()
-        .find(|d| d.symbol == Symbol::MSFT)
-        .expect("MSFT is in the scenario");
+        .find(|d| d.symbol == Symbol("VOLV-B"))
+        .expect("VOLV-B is the noise event");
     assert!(!noise.signal_buy);
     assert_eq!(noise.reason_code, "SENTIMENT_TOO_WEAK");
 
-    // The qualifying events are buys from the evaluator's own code.
+    // The qualifying event the run can actually act on: NESTE at 15 EUR x 100
+    // shares stays under the notional cap, so it is a buy *and* an order.
     let qualifying = report
         .decisions
         .iter()
-        .find(|d| d.symbol == Symbol::AAPL)
-        .expect("AAPL is in the scenario");
+        .find(|d| d.symbol == Symbol("NESTE"))
+        .expect("NESTE is in the scenario");
     assert!(qualifying.signal_buy);
     assert!(qualifying.order_placed);
 }
@@ -103,14 +104,14 @@ async fn a_risk_blocked_signal_is_shown_as_a_buy_with_no_order() {
     let blocked = report
         .decisions
         .iter()
-        .find(|d| d.symbol == Symbol::TSLA)
-        .expect("TSLA is in the scenario");
+        .find(|d| d.symbol == Symbol("DSV"))
+        .expect("DSV is in the scenario");
 
     // The evaluator said buy; the risk layer said no. Both facts survive.
     assert!(blocked.signal_buy, "the evaluator wanted this order");
     assert!(!blocked.order_placed, "the risk cap refused it");
     assert!(
-        !report.orders.iter().any(|o| o.symbol == Symbol::TSLA),
+        !report.orders.iter().any(|o| o.symbol == Symbol("DSV")),
         "no order may exist for a blocked signal"
     );
 }
@@ -147,7 +148,12 @@ async fn the_default_scenario_is_stable() {
     let symbols: Vec<Symbol> = scenario.events().iter().map(|e| e.symbol).collect();
     assert_eq!(
         symbols,
-        vec![Symbol::AAPL, Symbol::MSFT, Symbol::TSLA, Symbol::NVDA]
+        vec![
+            Symbol("NOVO-B"),
+            Symbol("VOLV-B"),
+            Symbol("DSV"),
+            Symbol("NESTE")
+        ]
     );
 }
 
@@ -156,8 +162,8 @@ async fn the_default_scenario_is_stable() {
 #[tokio::test]
 async fn a_noise_only_scenario_places_no_orders() {
     let scenario = Scenario::new(vec![
-        ScenarioEvent::noise(Symbol::AAPL, "Apple mentioned in passing", 50.0),
-        ScenarioEvent::noise(Symbol::MSFT, "Microsoft mentioned in passing", 90.0),
+        ScenarioEvent::noise(Symbol("NOVO-B"), "Apple mentioned in passing", 50.0),
+        ScenarioEvent::noise(Symbol("DSV"), "Microsoft mentioned in passing", 90.0),
     ]);
 
     let (report, outcome) = run_scenario(config(), &scenario).await;

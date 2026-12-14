@@ -40,7 +40,7 @@ mod tests {
     fn holding_target_is_respected() {
         let entry = Utc::now() - chrono::Duration::seconds(400);
         let pos = Position {
-            symbol: Symbol::AAPL,
+            symbol: Symbol("NOVO-B"),
             side: OrderSide::Buy,
             quantity: 1,
             avg_entry_price: 100.0,

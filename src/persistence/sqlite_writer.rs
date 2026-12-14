@@ -430,7 +430,7 @@ mod tests {
 
         let writer = SqliteAuditWriter::new(config.clone()).await.unwrap();
 
-        let event = NewsEventBuilder::new(Symbol::AAPL, "Apple reports earnings").build();
+        let event = NewsEventBuilder::new(Symbol("NOVO-B"), "Apple reports earnings").build();
         writer.record(AuditRecord::Event(event.clone())).unwrap();
         writer.flush().unwrap();
 
@@ -459,7 +459,7 @@ mod tests {
 
         let writer = SqliteAuditWriter::new(config).await.unwrap();
 
-        let event = NewsEventBuilder::new(Symbol::AAPL, "h").build();
+        let event = NewsEventBuilder::new(Symbol("NOVO-B"), "h").build();
 
         // Fill the channel
         writer.record(AuditRecord::Event(event.clone())).unwrap();

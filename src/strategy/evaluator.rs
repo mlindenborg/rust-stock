@@ -151,7 +151,7 @@ mod tests {
 
     fn buyable_event() -> NewsEvent {
         NewsEventBuilder::new(
-            crate::model::Symbol::AAPL,
+            crate::model::Symbol("NOVO-B"),
             "Apple beats on services revenue",
         )
         .category(NewsCategory::Earnings)
@@ -162,7 +162,7 @@ mod tests {
 
     fn held_position() -> Position {
         Position {
-            symbol: crate::model::Symbol::AAPL,
+            symbol: crate::model::Symbol("NOVO-B"),
             side: crate::model::OrderSide::Buy,
             quantity: 10,
             avg_entry_price: 100.0,
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn neutral_event_is_rejected_before_pricing() {
-        let flat = NewsEventBuilder::new(crate::model::Symbol::AAPL, "Apple trades flat")
+        let flat = NewsEventBuilder::new(crate::model::Symbol("NOVO-B"), "Apple trades flat")
             .category(NewsCategory::Macro)
             .sentiment(crate::model::Sentiment::Neutral, 0.0)
             .confidence(0.9)
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_spiked_symbol_is_not_chased() {
-        let mut quote = InMemoryQuoteProvider::mock_quote(crate::model::Symbol::AAPL, 200.0);
+        let mut quote = InMemoryQuoteProvider::mock_quote(crate::model::Symbol("NOVO-B"), 200.0);
         quote.previous_close = Some(100.0); // ask is already ~100% higher
         let decision = Evaluator::new().evaluate(&buyable_event(), Some(&quote), None);
         assert!(!decision.is_buy());
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_quoted_but_not_spiked_symbol_is_a_buy() {
-        let quote = InMemoryQuoteProvider::mock_quote(crate::model::Symbol::AAPL, 200.0);
+        let quote = InMemoryQuoteProvider::mock_quote(crate::model::Symbol("NOVO-B"), 200.0);
         let decision = Evaluator::new().evaluate(&buyable_event(), Some(&quote), None);
         assert!(decision.is_buy());
     }

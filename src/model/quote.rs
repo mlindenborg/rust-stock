@@ -74,7 +74,7 @@ mod tests {
 
     fn quote(bid: f64, ask: f64, prev: Option<f64>) -> Quote {
         Quote {
-            symbol: Symbol::AAPL,
+            symbol: Symbol("NOVO-B"),
             bid_price: bid,
             ask_price: ask,
             bid_size: 100,

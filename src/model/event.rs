@@ -109,7 +109,7 @@ mod tests {
     fn event(sentiment: Sentiment, score: f64, confidence: f64) -> NewsEvent {
         NewsEvent {
             id: Uuid::nil(),
-            symbol: Symbol::AAPL,
+            symbol: Symbol("NOVO-B"),
             published_at: Utc::now(),
             source: "replay".into(),
             headline: "h".into(),
