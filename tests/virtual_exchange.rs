@@ -48,10 +48,10 @@ async fn the_simulator_and_paper_share_one_submission_path() {
         halt_probability: 0.0,
         ..VirtualExchangeConfig::default()
     });
-    sim.set_price(Symbol::AAPL, 200.0);
+    sim.set_price(Symbol("NOVO-B"), 200.0);
     let sim_venue: std::sync::Arc<dyn Broker> = std::sync::Arc::new(sim);
 
-    let order = market_order(Symbol::AAPL, 100, OrderSide::Buy);
+    let order = market_order(Symbol("NOVO-B"), 100, OrderSide::Buy);
 
     let paper_ack = paper.submit_order(&order).await.expect("paper answers");
     let sim_ack = sim_venue
@@ -77,15 +77,19 @@ async fn the_simulator_and_paper_share_one_submission_path() {
 #[tokio::test]
 async fn paper_fills_at_the_limit_plus_bps_and_says_so() {
     let paper: std::sync::Arc<dyn Broker> = std::sync::Arc::new(PaperBroker::new("paper"));
-    let order = buy_limit(Symbol::AAPL, 195.50);
+    let order = buy_limit(Symbol("NOVO-B"), 195.50);
 
     let ack = paper.submit_order(&order).await.expect("paper answers");
 
     let fill = ack.fill_price.expect("a fill was reported");
+    // P1-7: slippage is adverse, but a limit fill may never exceed its own
+    // limit. The raw slippage would be ~195.59775, above the limit, so it is
+    // clamped rather than paid.
     assert!(
-        (fill - 195.50 * 1.0005).abs() < 1e-9,
-        "195.50 + 5bps, got {fill}"
+        (fill - 195.50).abs() < 1e-9,
+        "a buy limit must not fill above itself, got {fill}"
     );
+    assert!(fill <= 195.50, "limit violated: {fill}");
     assert_eq!(ack.filled_quantity, 100);
 }
 
@@ -97,11 +101,11 @@ async fn an_unfilled_limit_is_accepted_but_reports_no_fill() {
         halt_probability: 0.0,
         ..VirtualExchangeConfig::default()
     });
-    sim.set_price(Symbol::AAPL, 200.0);
+    sim.set_price(Symbol("NOVO-B"), 200.0);
     let venue: std::sync::Arc<dyn Broker> = std::sync::Arc::new(sim.clone());
 
     let ack = venue
-        .submit_order(&buy_limit(Symbol::AAPL, 100.0))
+        .submit_order(&buy_limit(Symbol("NOVO-B"), 100.0))
         .await
         .expect("answers");
 
@@ -118,11 +122,11 @@ async fn a_duplicate_order_cannot_double_fill_through_the_manager() {
         halt_probability: 0.0,
         ..VirtualExchangeConfig::default()
     });
-    sim.set_price(Symbol::AAPL, 200.0);
+    sim.set_price(Symbol("NOVO-B"), 200.0);
     let venue: std::sync::Arc<dyn Broker> = std::sync::Arc::new(sim.clone());
 
     let mut manager = OrderManager::new(std::sync::Arc::clone(&venue));
-    let order = market_order(Symbol::AAPL, 100, OrderSide::Buy);
+    let order = market_order(Symbol("NOVO-B"), 100, OrderSide::Buy);
 
     let first = manager.submit(order.clone()).await.expect("submits");
     let second = manager.submit(order).await.expect("answers");
@@ -231,15 +235,15 @@ async fn slippage_is_adverse_in_both_directions() {
         halt_probability: 0.0,
         ..VirtualExchangeConfig::default()
     });
-    sim.set_price(Symbol::AAPL, 200.0);
+    sim.set_price(Symbol("NOVO-B"), 200.0);
     let venue: std::sync::Arc<dyn Broker> = std::sync::Arc::new(sim.clone());
 
     let buy = venue
-        .submit_order(&market_order(Symbol::AAPL, 10, OrderSide::Buy))
+        .submit_order(&market_order(Symbol("NOVO-B"), 10, OrderSide::Buy))
         .await
         .expect("answers");
     let sell = venue
-        .submit_order(&market_order(Symbol::AAPL, 10, OrderSide::Sell))
+        .submit_order(&market_order(Symbol("NOVO-B"), 10, OrderSide::Sell))
         .await
         .expect("answers");
 

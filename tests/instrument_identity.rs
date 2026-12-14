@@ -70,23 +70,26 @@ fn the_shipped_universe_resolves_per_venue() {
 
     assert_eq!(
         registry.len(),
-        7,
-        "the shipped universe is seven instruments"
+        config.instruments.len(),
+        "every shipped row resolves to an identity"
     );
     assert!(registry.rejected().is_empty());
 
-    let aapl = registry
-        .resolve("AAPL", &"XNAS".parse().expect("valid MIC"))
-        .expect("AAPL must resolve on XNAS");
-    assert_eq!(aapl.symbol, "AAPL");
-    assert_eq!(aapl.id.isin.as_str(), "US0378331005");
-    assert_eq!(aapl.id.venue_mic.as_str(), "XNAS");
+    // A Nordic instrument resolves on its own venue (ADR 001).
+    let novo = registry
+        .resolve("NOVO-B", &"XCSE".parse().expect("valid MIC"))
+        .expect("NOVO-B must resolve on XCSE");
+    assert_eq!(novo.symbol, "NOVO-B");
+    assert_eq!(novo.id.ticker, "NOVO-B");
+    assert_eq!(novo.id.venue_mic.as_str(), "XCSE");
+    assert_eq!(novo.currency.as_str(), "DKK");
 
-    // The same bare ticker on a Nordic venue is not this instrument.
+    // The same ticker on a different Nordic venue is a different instrument,
+    // and a ticker that is not listed at all is unknown.
     let err = registry
-        .resolve("AAPL", &"XCSE".parse().expect("valid MIC"))
-        .expect_err("AAPL is not listed on XCSE");
-    assert!(matches!(err, IdentityError::UnknownVenue { .. }));
+        .resolve("NOVO-B", &"XSTO".parse().expect("valid MIC"))
+        .expect_err("NOVO-B is not listed on XSTO");
+    assert!(matches!(err, IdentityError::UnknownInstrument { .. }));
 }
 
 /// Two venues must produce distinct identities for the same bare ticker.
@@ -94,12 +97,11 @@ fn the_shipped_universe_resolves_per_venue() {
 fn a_second_venue_makes_the_same_ticker_a_different_instrument() {
     let mut config = load();
     // List the same ticker on a second venue as a genuinely different
-    // instrument: another ISIN, another currency.
-    let mut nordic = config.instruments[0].clone();
-    nordic.exchange = "XCSE".into();
-    nordic.currency = "DKK".into();
-    nordic.isin = Some("DK0060534915".into());
-    config.instruments.push(nordic);
+    // instrument: another currency.
+    let mut other_venue = config.instruments[0].clone();
+    other_venue.exchange = "XSTO".into();
+    other_venue.currency = "SEK".into();
+    config.instruments.push(other_venue);
 
     let registry = InstrumentRegistry::build(
         &config
@@ -109,15 +111,14 @@ fn a_second_venue_makes_the_same_ticker_a_different_instrument() {
             .collect::<Vec<_>>(),
     );
 
-    let us = registry
-        .resolve("AAPL", &"XNAS".parse().expect("valid MIC"))
-        .expect("AAPL on XNAS");
-    let eu = registry
-        .resolve("AAPL", &"XCSE".parse().expect("valid MIC"))
-        .expect("AAPL on XCSE");
-    assert_ne!(us.id, eu.id);
-    assert_ne!(us.id.isin.as_str(), eu.id.isin.as_str());
-    assert_ne!(us.currency.as_str(), eu.currency.as_str());
+    let first = registry
+        .resolve("NOVO-B", &"XCSE".parse().expect("valid MIC"))
+        .expect("NOVO-B on XCSE");
+    let second = registry
+        .resolve("NOVO-B", &"XSTO".parse().expect("valid MIC"))
+        .expect("NOVO-B on XSTO");
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.currency.as_str(), second.currency.as_str());
 }
 
 /// AC2, on the shipped FX config: notional is converted into base currency and

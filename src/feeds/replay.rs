@@ -281,7 +281,7 @@ mod tests {
             MarketDataOptions {
                 url: "fixture".into(),
                 api_key: None,
-                symbols: vec!["AAPL".into(), "MSFT".into()],
+                symbols: vec!["NOVO-B".into(), "DSV".into()],
                 polling_interval_ms: 1,
             },
         )
@@ -298,8 +298,8 @@ mod tests {
         .expect("fixture must load");
         let events = feed.events().expect("events must parse");
         assert_eq!(events.len(), 5);
-        assert_eq!(events[0].symbol, Symbol::AAPL);
-        assert_eq!(events[4].symbol, Symbol::TSLA);
+        assert_eq!(events[0].symbol, Symbol("NOVO-B"));
+        assert_eq!(events[4].symbol, Symbol("ORSTED"));
     }
 
     #[test]

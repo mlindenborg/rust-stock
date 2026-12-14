@@ -83,8 +83,27 @@ fn a_future_schema_version_is_rejected_rather_than_ignored() {
 }
 
 #[test]
+fn an_unverified_isin_is_a_valid_briefing_and_a_malformed_one_is_not() {
+    // The ISIN rework made ISIN optional metadata on Identity, and the briefing
+    // follows: `null` means "not verified", not "invalid".
+    let raw = read_golden();
+    let unverified = raw.replace("\"isin\": \"DK0060336014\"", "\"isin\": null");
+    assert_ne!(unverified, raw, "the rewrite must actually have happened");
+    let briefing =
+        CompanyBriefing::from_json_str(&unverified).expect("an unverified ISIN must be allowed");
+    assert!(briefing.isin.is_none());
+
+    // A wrong check digit never even parses: `Isin::deserialize` enforces the
+    // Luhn check, so a briefing cannot carry a malformed ISIN at all.
+    let malformed = raw.replace("\"DK0060336014\"", "\"DK0060336015\"");
+    let err = CompanyBriefing::from_json_str(&malformed)
+        .expect_err("a malformed ISIN must not be accepted");
+    assert!(matches!(err, BriefingError::Json(_)), "got {err:?}");
+}
+
+#[test]
 fn a_briefing_missing_as_of_cannot_be_parsed() {
-    let raw = std::fs::read_to_string(Path::new(GOLDEN)).expect("golden fixture must exist");
+    let raw = read_golden();
     let without_as_of: String = raw
         .lines()
         .filter(|l| !l.contains("\"as_of\""))

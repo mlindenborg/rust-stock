@@ -196,7 +196,7 @@ mod tests {
     fn identity() -> InstrumentId {
         InstrumentId {
             venue_mic: "XCSE".parse::<VenueMic>().expect("valid MIC"),
-            isin: crate::model::instrument::Isin::parse("DK0060336014").expect("valid ISIN"),
+            ticker: "NOVO-B".to_string(),
         }
     }
 

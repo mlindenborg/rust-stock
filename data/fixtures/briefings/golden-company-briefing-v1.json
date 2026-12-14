@@ -2,7 +2,7 @@
   "schema_version": 1,
   "instrument_id": {
     "venue_mic": "XCSE",
-    "isin": "DK0060336014"
+    "ticker": "NOVO-B"
   },
   "isin": "DK0060336014",
   "as_of": "2026-12-14T06:00:00Z",

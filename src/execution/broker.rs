@@ -7,7 +7,7 @@
 
 use uuid::Uuid;
 
-use crate::model::{Order, OrderAck, OrderType};
+use crate::model::{Order, OrderAck, OrderSide, OrderType};
 
 use super::idempotency::IdempotencyLog;
 
@@ -130,13 +130,30 @@ impl PaperBroker {
     }
 
     /// Deterministic fill price for an order given the reference price.
+    ///
+    /// Slippage is always *adverse to the order*: you pay above the ask on a buy
+    /// and receive below the bid on a sell. It is never allowed to push a limit
+    /// fill past the limit, because that would "fill" an order at a price the
+    /// sender never agreed to.
     #[must_use]
     pub fn fill_price(&self, order: &Order, reference_price: f64) -> f64 {
         let base = match order.r#type {
             OrderType::Market => reference_price,
             OrderType::Limit { limit_price } => limit_price,
         };
-        base + (base * self.slippage_bps / 10_000.0)
+        let slipped = base + (base * self.slippage_bps / 10_000.0);
+
+        match order.r#type {
+            // A buy may never fill above its own limit.
+            OrderType::Limit { limit_price } if order.side == OrderSide::Buy => {
+                slipped.min(limit_price)
+            }
+            // A sell may never fill below its own limit.
+            OrderType::Limit { limit_price } if order.side == OrderSide::Sell => {
+                slipped.max(limit_price)
+            }
+            _ => slipped,
+        }
     }
 }
 
@@ -184,11 +201,32 @@ impl Broker for PaperBroker {
         // fill. The virtual exchange (SS-19) fills partially or not at all and
         // reports exactly the same fields, which is what lets the engine treat
         // both through one path.
+        //
+        // `limit_or_zero` returns the limit price for a limit order, which is
+        // the reference a paper fill is measured against; a market order has no
+        // limit so it fills at whatever the caller passes.
         let (filled_quantity, fill_price) = if accepted {
-            (
-                order.quantity,
-                Some(self.fill_price(order, limit_or_zero(order))),
-            )
+            let reference = limit_or_zero(order);
+            let price = self.fill_price(order, reference);
+            // A limit the slippage already consumed cannot be filled at all:
+            // paying above a buy limit (or below a sell limit) is a rejection,
+            // not a fill.
+            match order.r#type {
+                OrderType::Limit { limit_price }
+                    if (order.side == OrderSide::Buy && price > limit_price)
+                        || (order.side == OrderSide::Sell && price < limit_price) =>
+                {
+                    tracing::warn!(
+                        symbol = %order.symbol,
+                        side = %order.side,
+                        %limit_price,
+                        %price,
+                        "limit not reached at the quoted price; order not filled"
+                    );
+                    (0, None)
+                }
+                _ => (order.quantity, Some(price)),
+            }
         } else {
             (0, None)
         };

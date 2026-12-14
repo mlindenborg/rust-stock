@@ -150,7 +150,7 @@ mod tests {
         let writer = InMemoryAuditWriter::new();
         assert!(writer.is_empty());
 
-        let event = NewsEventBuilder::new(Symbol::AAPL, "Apple reports earnings").build();
+        let event = NewsEventBuilder::new(Symbol("NOVO-B"), "Apple reports earnings").build();
         writer.record(AuditRecord::Event(event.clone())).unwrap();
         writer
             .record(AuditRecord::Decision {
@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn the_buffer_is_bounded() {
         let writer = InMemoryAuditWriter::with_capacity(3);
-        let event = NewsEventBuilder::new(Symbol::MSFT, "h").build();
+        let event = NewsEventBuilder::new(Symbol("DSV"), "h").build();
         for _ in 0..10 {
             writer.record(AuditRecord::Event(event.clone())).unwrap();
         }

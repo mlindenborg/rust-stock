@@ -99,7 +99,10 @@ impl NewsFeed for HttpPollFeed {
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
-            let mut last_seen_id: Option<String> = None;
+            // Bounded dedup window: the provider ids seen recently. A set that
+            // grows forever is a slow memory leak in a long-running process, so
+            // it keeps a fixed number of the most recent ids.
+            let mut seen_ids = SeenIds::new(DEDUP_WINDOW);
 
             loop {
                 ticker.tick().await;
@@ -138,31 +141,29 @@ impl NewsFeed for HttpPollFeed {
                     }
                 };
 
-                // Convert to domain events
-                let events = match parse_news_response(api_response) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!(feed = %feed_name, error = %e, "failed to parse news articles");
-                        continue;
-                    }
-                };
-
-                // Filter out already-seen events (simple dedup by ID)
-                let new_events: Vec<_> = events
-                    .into_iter()
-                    .filter(|e| {
-                        if let Some(last) = &last_seen_id {
-                            e.id.to_string() != *last
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-
-                if let Some(last) = new_events.last() {
-                    last_seen_id = Some(last.id.to_string());
+                // Parse per article. A bad article costs that article only; the
+                // rest of the poll is still delivered.
+                let parsed = parse_news_response(api_response);
+                if !parsed.failures.is_empty() {
+                    tracing::warn!(
+                        feed = %feed_name,
+                        seen = parsed.articles_seen(),
+                        failed = parsed.failures.len(),
+                        "some news articles were rejected"
+                    );
                 }
 
+                // Dedup on the event id, which is derived deterministically from
+                // the provider id, so the same article always maps to the same
+                // event. A bounded set of the most recent ids: a provider that
+                // re-sends an old article is caught, and the set cannot grow
+                // without limit.
+                let mut new_events = Vec::with_capacity(parsed.events.len());
+                for event in parsed.events {
+                    if seen_ids.insert(event.id) {
+                        new_events.push(event);
+                    }
+                }
                 // Send events with telemetry
                 for event in new_events {
                     // Record feed latency (provider timestamp -> local receive)
@@ -223,16 +224,16 @@ pub enum FeedError {
 /// the fields below; adjust `parse_news_response` if the provider uses
 /// a different envelope (e.g., {"articles": [...]}).
 #[derive(Debug, Deserialize)]
-struct NewsApiResponse {
+pub struct NewsApiResponse {
     articles: Vec<NewsApiArticle>,
 }
 
 #[derive(Debug, Deserialize)]
-struct NewsApiArticle {
+pub struct NewsApiArticle {
     id: String,
     title: String,
     summary: Option<String>,
-    #[serde(with = "chrono::serde::ts_seconds")]
+    #[serde(with = "chrono::serde::ts_milliseconds")]
     published_at: DateTime<Utc>,
     source: String,
     symbol: String,
@@ -246,23 +247,142 @@ struct NewsApiArticle {
 ///
 /// This is the single place where the provider's schema is mapped to our
 /// domain types. Change this function when integrating a new provider.
-fn parse_news_response(response: NewsApiResponse) -> Result<Vec<NewsEvent>, FeedError> {
-    let mut events = Vec::new();
+/// One article that could not be turned into a [`NewsEvent`], and why.
+///
+/// Returned beside the events rather than aborting the batch: one bad article
+/// must cost that article, not the others in the same poll.
+#[derive(Clone, Debug)]
+pub struct ArticleParseFailure {
+    /// The provider's id for the failed article.
+    pub provider_id: String,
+    /// Why it was rejected.
+    pub reason: String,
+}
+
+/// The outcome of parsing one news response.
+#[derive(Clone, Debug, Default)]
+pub struct ParsedNews {
+    /// Articles that became events.
+    pub events: Vec<NewsEvent>,
+    /// Articles that were rejected, with reasons.
+    pub failures: Vec<ArticleParseFailure>,
+}
+
+impl ParsedNews {
+    /// Total articles seen, so a caller can report a success ratio.
+    #[must_use]
+    pub fn articles_seen(&self) -> usize {
+        self.events.len() + self.failures.len()
+    }
+}
+
+/// How many provider ids the news feed remembers for deduplication.
+///
+/// Large enough that a provider re-sending an article from earlier in the same
+/// session is still caught, small enough that the set never grows without
+/// limit in a process that runs for days.
+const DEDUP_WINDOW: usize = 4_096;
+
+/// A bounded set of recently seen ids, oldest evicted first.
+///
+/// A `HashSet` alone would grow for the lifetime of the process, so the set is
+/// backed by a `VecDeque` that evicts once it passes [`DEDUP_WINDOW`].
+#[derive(Debug)]
+pub struct SeenIds {
+    seen: std::collections::HashSet<uuid::Uuid>,
+    order: std::collections::VecDeque<uuid::Uuid>,
+    capacity: usize,
+}
+
+impl SeenIds {
+    /// Create a bounded set holding at most `capacity` ids.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            seen: std::collections::HashSet::with_capacity(capacity),
+            order: std::collections::VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    /// Record `id`, returning `true` if it was not already present.
+    pub fn insert(&mut self, id: uuid::Uuid) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    /// How many ids are currently remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Whether the set is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+/// The stable event id for a provider article.
+///
+/// A deterministic id is what makes deduplication work: the same article always
+/// maps to the same event, so a re-poll cannot double-emit it. Most providers do
+/// not use UUID ids, so parsing theirs and falling back to a random UUID both
+/// fail. FNV-1a over fixed-width bytes rather than UUIDv5, which would drag in a
+/// SHA-1 dependency for one hash.
+#[must_use]
+pub fn article_event_id(source: &str, provider_id: &str) -> Uuid {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{source}/{provider_id}").as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Uuid::from_u128(u128::from(hash))
+}
+/// Parse the provider's JSON response into events, per article.
+///
+/// This is the single place where the provider's schema is mapped to our domain
+/// types. Change this function when integrating a new provider.
+///
+/// Every article is parsed independently: a bad symbol or sentiment costs that
+/// article only. Returns the events and the failures so the caller can count and
+/// log them rather than losing the batch.
+#[must_use]
+pub fn parse_news_response(response: NewsApiResponse) -> ParsedNews {
+    let mut parsed = ParsedNews::default();
+
     for article in response.articles {
-        let symbol = article
-            .symbol
-            .parse()
-            .map_err(|e| FeedError::Parse(format!("unknown symbol {}: {}", article.symbol, e)))?;
+        let provider_id = article.id.clone();
+
+        let symbol = match article.symbol.parse() {
+            Ok(symbol) => symbol,
+            Err(e) => {
+                parsed.failures.push(ArticleParseFailure {
+                    provider_id,
+                    reason: format!("unknown symbol: {e}"),
+                });
+                continue;
+            }
+        };
 
         let sentiment = match article.sentiment.to_ascii_lowercase().as_str() {
             "positive" => Sentiment::Positive,
             "negative" => Sentiment::Negative,
             "neutral" => Sentiment::Neutral,
             other => {
-                return Err(FeedError::Parse(format!(
-                    "unknown sentiment '{}' in article {}",
-                    other, article.id
-                )));
+                parsed.failures.push(ArticleParseFailure {
+                    provider_id,
+                    reason: format!("unknown sentiment '{other}'"),
+                });
+                continue;
             }
         };
 
@@ -277,8 +397,8 @@ fn parse_news_response(response: NewsApiResponse) -> Result<Vec<NewsEvent>, Feed
             _ => NewsCategory::Other,
         };
 
-        events.push(NewsEvent {
-            id: Uuid::parse_str(&article.id).unwrap_or_else(|_| Uuid::new_v4()),
+        parsed.events.push(NewsEvent {
+            id: article_event_id(&article.source, &article.id),
             symbol,
             published_at: article.published_at,
             source: article.source,
@@ -290,7 +410,8 @@ fn parse_news_response(response: NewsApiResponse) -> Result<Vec<NewsEvent>, Feed
             confidence: article.confidence.clamp(0.0, 1.0),
         });
     }
-    Ok(events)
+
+    parsed
 }
 
 /// Builder for [`NewsEvent`]s, used by tests and the replay harness.
@@ -367,5 +488,90 @@ impl NewsEventBuilder {
             category: self.category,
             confidence: self.confidence,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+
+    fn article(id: &str, symbol: &str, sentiment: &str) -> NewsApiArticle {
+        NewsApiArticle {
+            id: id.into(),
+            title: format!("headline {id}"),
+            summary: None,
+            published_at: DateTime::parse_from_rfc3339("2026-06-01T10:00:00.000Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            source: "test-source".into(),
+            symbol: symbol.into(),
+            sentiment: sentiment.into(),
+            sentiment_score: 0.8,
+            category: "earnings".into(),
+            confidence: 0.9,
+        }
+    }
+    fn response(articles: Vec<NewsApiArticle>) -> NewsApiResponse {
+        NewsApiResponse { articles }
+    }
+    /// P0-5: one bad article must cost that article, not the batch.
+    #[test]
+    fn one_bad_article_does_not_discard_the_batch() {
+        let parsed = parse_news_response(response(vec![
+            article("a1", "NOVO-B", "positive"),
+            article("a2", "NOTATICKER", "positive"),
+            article("a3", "DSV", "sideways"),
+            article("a4", "VWS", "negative"),
+            article("a5", "ORSTED", "positive"),
+        ]));
+
+        assert_eq!(parsed.events.len(), 3, "three good articles survive");
+        assert_eq!(parsed.failures.len(), 2, "two bad articles are counted");
+        assert_eq!(parsed.articles_seen(), 5);
+        assert!(parsed.failures[0].reason.contains("unknown symbol"));
+        assert!(parsed.failures[1].reason.contains("unknown sentiment"));
+    }
+
+    /// P0-6: the event id is derived from the provider id, so the same article
+    /// always maps to the same event and a re-poll cannot double-emit it.
+    #[test]
+    fn the_event_id_is_deterministic_for_a_provider_article() {
+        let first = article_event_id("test-source", "abc123");
+        let second = article_event_id("test-source", "abc123");
+        assert_eq!(first, second);
+        assert_ne!(first, article_event_id("test-source", "xyz789"));
+        assert_ne!(first, article_event_id("other-source", "abc123"));
+    }
+
+    /// P0-6: the dedup window is bounded, so it cannot grow without limit.
+    #[test]
+    fn the_dedup_window_is_bounded() {
+        let mut seen = SeenIds::new(3);
+        for i in 0..10u8 {
+            seen.insert(uuid::Uuid::from_u128(u128::from(i)));
+        }
+
+        assert_eq!(seen.len(), 3, "only the last three ids are remembered");
+        assert!(seen.insert(uuid::Uuid::from_u128(0)));
+        assert!(!seen.insert(uuid::Uuid::from_u128(9)));
+    }
+
+    /// P0-3: millisecond-precision provider timestamps round-trip exactly.
+    #[test]
+    fn millisecond_timestamps_round_trip_exactly() {
+        let json = r#"{"articles":[{"id":"a1","title":"t","summary":null,
+            "published_at":1751442000000,"source":"s","symbol":"NOVO-B",
+            "sentiment":"positive","sentiment_score":0.8,"category":"earnings",
+            "confidence":0.9}]}"#;
+
+        let response: NewsApiResponse = serde_json::from_str(json).expect("parses");
+        let parsed = parse_news_response(response);
+
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(
+            parsed.events[0].published_at.timestamp_millis(),
+            1_751_442_000_000
+        );
     }
 }

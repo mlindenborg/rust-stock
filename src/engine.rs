@@ -845,12 +845,12 @@ mod tests {
         let task = tokio::spawn(Engine::quote_cache_task(upstream_rx, forward_tx));
 
         upstream_tx
-            .send(InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 200.0))
+            .send(InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 200.0))
             .await
             .unwrap();
 
         let forwarded = forward_rx.recv().await.expect("quote must be forwarded");
-        assert_eq!(forwarded.symbol, Symbol::AAPL);
+        assert_eq!(forwarded.symbol, Symbol("NOVO-B"));
 
         // Closing the upstream channel ends the forwarding task cleanly.
         drop(upstream_tx);
@@ -874,10 +874,18 @@ mod tests {
         let engine = Engine::new(AppConfig::default());
 
         // Every row of the built-in universe is in the allowlist and counts.
-        assert_eq!(engine.universe().coverage().total_rows, 7);
+        assert_eq!(
+            engine.universe().coverage().total_rows,
+            crate::model::KNOWN_SYMBOLS.len()
+        );
         // The built-in fallback carries no `as_of`, so it fails closed by
         // design rather than pretending to be an audited selection.
-        assert!(!engine.universe().lookup(Symbol::AAPL.as_str()).is_allowed());
+        assert!(
+            !engine
+                .universe()
+                .lookup(Symbol("NOVO-B").as_str())
+                .is_allowed()
+        );
     }
 
     /// An untrustworthy universe trades nothing rather than guessing (SS-8,
@@ -892,7 +900,7 @@ mod tests {
 
         assert!(engine.universe().is_empty());
         assert_eq!(
-            engine.universe().lookup(Symbol::AAPL.as_str()),
+            engine.universe().lookup(Symbol("NOVO-B").as_str()),
             crate::universe::UniverseStatus::Unknown
         );
     }
@@ -902,18 +910,18 @@ mod tests {
     #[test]
     fn the_exit_order_id_is_deterministic_for_a_position() {
         let entry = chrono::Utc::now();
-        let first = Engine::exit_order_id(Symbol::AAPL, entry, 100);
-        let second = Engine::exit_order_id(Symbol::AAPL, entry, 100);
+        let first = Engine::exit_order_id(Symbol("NOVO-B"), entry, 100);
+        let second = Engine::exit_order_id(Symbol("NOVO-B"), entry, 100);
 
         assert_eq!(first, second, "the same position must map to one id");
 
         // A genuinely different position is a different exit, so two distinct
         // exits are not collapsed into one id.
-        assert_ne!(first, Engine::exit_order_id(Symbol::MSFT, entry, 100));
-        assert_ne!(first, Engine::exit_order_id(Symbol::AAPL, entry, 50));
+        assert_ne!(first, Engine::exit_order_id(Symbol("DSV"), entry, 100));
+        assert_ne!(first, Engine::exit_order_id(Symbol("NOVO-B"), entry, 50));
         assert_ne!(
             first,
-            Engine::exit_order_id(Symbol::AAPL, entry + chrono::Duration::seconds(1), 100)
+            Engine::exit_order_id(Symbol("NOVO-B"), entry + chrono::Duration::seconds(1), 100)
         );
     }
 
@@ -922,7 +930,7 @@ mod tests {
     #[test]
     fn repeated_exit_failures_are_capped_and_flagged() {
         let mut engine = Engine::new(AppConfig::default());
-        let symbol = Symbol::AAPL;
+        let symbol = Symbol("NOVO-B");
         let reason = ExitReason::MaxHoldingTime;
 
         assert!(!engine.is_exit_stalled(symbol), "nothing stalled yet");
@@ -957,7 +965,7 @@ mod tests {
     #[test]
     fn a_successful_exit_resets_the_attempt_counter() {
         let mut engine = Engine::new(AppConfig::default());
-        let symbol = Symbol::AAPL;
+        let symbol = Symbol("NOVO-B");
         let reason = ExitReason::StopLoss;
 
         engine.note_failed_exit(symbol, reason, "halted");
@@ -985,7 +993,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_position_exits_and_records_realised_pnl() {
         let mut engine = Engine::new(AppConfig::default());
-        let symbol = Symbol::AAPL;
+        let symbol = Symbol("NOVO-B");
 
         // A position opened well past the 300s holding target.
         engine.positions.open(Position {
@@ -1062,7 +1070,7 @@ mod tests {
         let config = AppConfig::default();
         let mut engine = Engine::new(config);
         engine.exits = ExitManager::holding_time_only(300).with_take_profit_pct(5.0);
-        let symbol = Symbol::AAPL;
+        let symbol = Symbol("NOVO-B");
 
         engine.positions.open(Position {
             symbol,
@@ -1131,7 +1139,7 @@ mod tests {
     #[tokio::test]
     async fn a_retried_exit_cannot_double_close() {
         let mut engine = Engine::new(AppConfig::default());
-        let symbol = Symbol::AAPL;
+        let symbol = Symbol("NOVO-B");
 
         engine.positions.open(Position {
             symbol,
@@ -1199,9 +1207,9 @@ mod tests {
         // Seed the simulator's price before the engine owns it, so the first
         // order triggers the halt and the exit is refused.
         let sim = VirtualExchange::new(config.virtual_exchange.clone());
-        sim.set_price(Symbol::AAPL, 100.0);
+        sim.set_price(Symbol("NOVO-B"), 100.0);
         let mut engine = Engine::new(config).with_broker(std::sync::Arc::new(sim));
-        let symbol = Symbol::AAPL;
+        let symbol = Symbol("NOVO-B");
 
         engine.positions.open(Position {
             symbol,

@@ -132,11 +132,21 @@ impl Scenario {
 /// what sets the boundary.
 #[must_use]
 pub fn default_scenario() -> Scenario {
+    // Nordic large caps on the venues ADR 001 selected. Prices are in each
+    // instrument's own currency: DKK for XCSE, SEK for XSTO, EUR for XHEL.
     Scenario::new(vec![
-        ScenarioEvent::qualifying(Symbol::AAPL, "Apple beats earnings expectations", 50.0),
-        ScenarioEvent::noise(Symbol::MSFT, "Microsoft mentions cloud in passing", 90.0),
-        ScenarioEvent::qualifying(Symbol::TSLA, "Tesla raises full-year guidance", 250.0),
-        ScenarioEvent::qualifying(Symbol::NVDA, "Nvidia wins new AI accelerator order", 85.0),
+        ScenarioEvent::qualifying(
+            Symbol("NOVO-B"),
+            "Novo Nordisk beats earnings expectations",
+            350.0,
+        ),
+        ScenarioEvent::noise(
+            Symbol("VOLV-B"),
+            "Volvo mentions software in passing",
+            280.0,
+        ),
+        ScenarioEvent::qualifying(Symbol("DSV"), "DSV raises full-year guidance", 1_400.0),
+        ScenarioEvent::qualifying(Symbol("NESTE"), "Neste wins new refinery contract", 15.0),
     ])
 }
 

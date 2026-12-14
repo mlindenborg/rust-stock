@@ -88,14 +88,14 @@ mod tests {
     #[test]
     fn a_tight_fresh_quote_passes() {
         let policy = PreTradePolicy::default();
-        let quote = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 200.0);
+        let quote = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 200.0);
         assert_eq!(policy.check(&quote, &Utc::now()), Ok(()));
     }
 
     #[test]
     fn a_wide_spread_is_rejected() {
         let policy = PreTradePolicy::default();
-        let mut quote = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 100.0);
+        let mut quote = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 100.0);
         quote.ask_price = 110.0; // 4.8% spread vs the 0.5% cap
         assert!(matches!(
             policy.check(&quote, &Utc::now()),
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn a_stale_quote_is_rejected() {
         let policy = PreTradePolicy::default();
-        let mut quote = InMemoryQuoteProvider::mock_quote(Symbol::AAPL, 100.0);
+        let mut quote = InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 100.0);
         quote.timestamp = Utc::now() - chrono::Duration::seconds(2);
         assert!(matches!(
             policy.check(&quote, &Utc::now()),

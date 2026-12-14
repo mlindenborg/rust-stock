@@ -123,7 +123,7 @@ fn the_idempotency_log_evicts_in_fifo_order() {
 fn sample_order(id: Uuid, quantity: u32) -> Order {
     Order {
         id,
-        symbol: Symbol::AAPL,
+        symbol: Symbol("NOVO-B"),
         side: OrderSide::Buy,
         r#type: OrderType::Limit { limit_price: 195.5 },
         quantity,

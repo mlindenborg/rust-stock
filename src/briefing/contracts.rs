@@ -8,9 +8,16 @@
 //!
 //! ## Deviations from the illustrative JSON in §2.3
 //!
-//! - `instrument_id` is a `(venue MIC, ISIN)` pair rather than an integer key.
-//!   Ticker-only identity is exactly the ambiguity SS-10 removed; re-introducing
-//!   an integer key here would need a new registry to map it back.
+//! - `instrument_id` is a `(venue MIC, ticker)` pair rather than an integer key.
+//!   Ticker-only identity is the ambiguity SS-10 removed; an integer key here
+//!   would need a new registry to map it back. It matches `model::InstrumentId`
+//!   exactly, after the ISIN rework moved the ISIN to `InstrumentIdentity`.
+//! - `isin` is `Option<Isin>`. It is now genuinely *independent* information
+//!   rather than a duplicate of the identity: the ISIN rework made it optional
+//!   metadata because a placeholder universe has no verified ISINs, and a
+//!   briefing is allowed to describe such an instrument. `null` means the
+//!   instrument's ISIN is not verified, which is honest — a fabricated or
+//!   wrong check digit is worse than none.
 //! - `days_to_next_earnings` is `Option<u16>`. `null` means *unknown*. The
 //!   document's illustrative `0` would read as "earnings today", which is a
 //!   fabricated number of precisely the kind the architecture forbids.
@@ -349,8 +356,13 @@ impl BriefingProvenance {
 #[serde(deny_unknown_fields)]
 pub struct CompanyBriefing {
     pub schema_version: u32,
+    /// The `(venue MIC, ticker)` identity. This is the key.
     pub instrument_id: InstrumentId,
-    pub isin: Isin,
+    /// ISIN, when the instrument's is verified. `None` when it is not.
+    ///
+    /// Independent of [`Self::instrument_id`]: after the ISIN rework, an
+    /// instrument can be identified and quoted without a verified ISIN.
+    pub isin: Option<Isin>,
     /// The instant this briefing is valid for. Mandatory, never defaulted.
     pub as_of: DateTime<Utc>,
     pub facts: BriefingFacts,
@@ -397,12 +409,6 @@ impl CompanyBriefing {
                 supported: SCHEMA_VERSION,
             });
         }
-        if self.isin != self.instrument_id.isin {
-            return Err(BriefingError::IdentityMismatch {
-                instrument_isin: self.instrument_id.isin.to_string(),
-                isin_field: self.isin.to_string(),
-            });
-        }
         self.facts.validate()?;
         for (event_type, stat) in &self.reaction_stats {
             stat.validate(*event_type)?;
@@ -441,10 +447,12 @@ impl CompanyBriefing {
     #[must_use]
     pub fn render_prefix(&self) -> String {
         let mut out = String::with_capacity(512);
-        out.push_str(&format!(
-            "# Briefing {} ({})\n",
-            self.instrument_id, self.isin
-        ));
+        out.push_str(&format!("# Briefing {}\n", self.instrument_id));
+        if let Some(isin) = &self.isin {
+            out.push_str(&format!("isin={isin}\n"));
+        } else {
+            out.push_str("isin=unverified\n");
+        }
         out.push_str(&format!("as_of={}\n", self.as_of.to_rfc3339()));
         out.push_str("facts: ");
         out.push_str(&format!(
@@ -552,12 +560,6 @@ pub enum BriefingError {
     #[error("unsupported briefing schema version {found}; this build understands {supported}")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
 
-    #[error("briefing isin {isin_field} does not match instrument identity {instrument_isin}")]
-    IdentityMismatch {
-        instrument_isin: String,
-        isin_field: String,
-    },
-
     #[error("code-computed fact {field} is out of range: {value}")]
     FactOutOfRange { field: &'static str, value: f64 },
 
@@ -611,7 +613,7 @@ mod tests {
     fn identity() -> InstrumentId {
         InstrumentId {
             venue_mic: "XCSE".parse::<VenueMic>().expect("valid MIC"),
-            isin: Isin::parse("DK0060336014").expect("valid ISIN"),
+            ticker: "NOVO-B".to_string(),
         }
     }
 
@@ -652,7 +654,7 @@ mod tests {
         CompanyBriefing {
             schema_version: SCHEMA_VERSION,
             instrument_id: identity(),
-            isin: identity().isin,
+            isin: Some(Isin::parse("DK0060336014").expect("valid ISIN")),
             as_of: Utc
                 .with_ymd_and_hms(2026, 12, 14, 6, 0, 0)
                 .single()
@@ -713,13 +715,22 @@ mod tests {
     }
 
     #[test]
-    fn an_isin_that_disagrees_with_the_identity_is_rejected() {
+    fn an_unverified_isin_is_allowed_and_a_wrong_one_is_rejected() {
+        // After the ISIN rework, identity is (venue, ticker) and the ISIN is
+        // independent metadata. `None` therefore means "not verified", not
+        // "invalid" — a briefing may describe an instrument whose ISIN is unknown.
         let mut b = briefing();
-        b.isin = Isin::parse("US0378331005").expect("valid ISIN");
-        assert!(matches!(
-            b.validate(),
-            Err(BriefingError::IdentityMismatch { .. })
-        ));
+        b.isin = None;
+        assert_eq!(b.validate(), Ok(()));
+        assert!(b.render_prefix().contains("isin=unverified"));
+
+        b.isin = Some(Isin::parse("DK0060336014").expect("valid"));
+        assert_eq!(b.validate(), Ok(()));
+        assert!(b.render_prefix().contains("isin=DK0060336014"));
+
+        // A malformed ISIN never gets this far: `Isin::parse` enforces the Luhn
+        // check digit, so the briefing cannot carry a wrong one at all.
+        assert!(Isin::parse("DK0060336015").is_err());
     }
 
     #[test]

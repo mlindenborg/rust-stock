@@ -7,14 +7,15 @@
 #
 # ## Selection criteria (documented, manual — SS-8)
 #
-# Starting POC universe: the seven tickers the engine's `Symbol` model is
-# registered for (`crate::model::KNOWN_SYMBOLS`), so every row resolves to a
-# tradable instrument rather than failing closed. Each row carries provenance.
+# Nordic large caps on the venues ADR 001 selected: Nasdaq Copenhagen (XCSE),
+# Stockholm (XSTO), Helsinki (XHEL) and Iceland (XICE), trading in DKK, SEK,
+# EUR and ISK respectively. Risk limits are currency-normalised through the FX
+# cache, so a mixed-currency universe is expressible.
 #
-# This is the starting set the addendum §3.1 describes (50-100 liquid,
-# supported symbols) and is deliberately narrow: widening it waits for a
-# net-positive replay result on this set. The EU liquid universe placeholder is
-# `config/universe_placeholder_eu.toml`.
+# The set is deliberately bounded: the addendum §3.1 says start with 50–100
+# liquid, supported symbols and widen only once replay shows a net-positive
+# result on this set. Every row resolves to a registered `Symbol`, so every row
+# is tradable rather than failing closed.
 #
 # ## Provenance is mandatory (AC3)
 #
@@ -26,85 +27,462 @@
 #
 # ## Identity columns (SS-10)
 #
-# `exchange` is the venue column and holds a MIC (ADR 001 activates XCSE), so
-# `(exchange, isin)` is the instrument's identity and a bare ticker is never
-# enough. `tick_size` and `lot_size` are mandatory: a row without them is
-# rejected by the identity model rather than defaulted to zero, which would
-# silently break every rounding computation.
+# `exchange` is the venue column and holds a MIC, so `(venue, ticker)` is the
+# instrument's identity and a bare ticker is never enough. `tick_size` and
+# `lot_size` are mandatory: a row without them is rejected by the identity
+# model rather than defaulted to zero, which would silently break every
+# rounding computation.
+#
+# `isin` is deliberately absent. These are placeholders, and an ISIN carries a
+# Luhn check digit, so hand-writing one that fails validation would be worse
+# than omitting it: a typo'd ISIN is exactly the duplicate-identity bug the
+# SS-10 model exists to catch. Real ISINs come from the instrument master the
+# overnight pipeline builds.
+#
+# ## Market data
+#
+# The prices, spreads and volumes in the rows below are placeholders for
+# structure only. Real reference data comes from the instrument master the
+# overnight pipeline builds (addendum §3.1, SS-2), and no live bid/ask is ever
+# taken from this file (spec §6).
+# --- XCSE ---
 
 [[instruments]]
-symbol = "AAPL"
-name = "Apple Inc."
-exchange = "XNAS"
-currency = "USD"
-isin = "US0378331005"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "NOVO-B"
+name = "Novo Nordisk A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
-symbol = "MSFT"
-name = "Microsoft Corporation"
-exchange = "XNAS"
-currency = "USD"
-isin = "US5949181045"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "DSV"
+name = "DSV A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
-symbol = "GOOGL"
-name = "Alphabet Inc."
-exchange = "XNAS"
-currency = "USD"
-isin = "US02079K3059"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "NSIS-B"
+name = "Novonesis A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
-symbol = "AMZN"
-name = "Amazon.com Inc."
-exchange = "XNAS"
-currency = "USD"
-isin = "US0231351067"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "VWS"
+name = "Vestas Wind Systems A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
-symbol = "TSLA"
-name = "Tesla, Inc."
-exchange = "XNAS"
-currency = "USD"
-isin = "US88160R1014"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "ORSTED"
+name = "Orsted A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
-symbol = "NVDA"
-name = "NVIDIA Corporation"
-exchange = "XNAS"
-currency = "USD"
-isin = "US67066G1040"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "CARL-B"
+name = "Carlsberg A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
 
 [[instruments]]
-symbol = "META"
-name = "Meta Platforms, Inc."
-exchange = "XNAS"
-currency = "USD"
-isin = "US30303M1027"
-source = "initial-poc-universe"
-as_of = "2026-12-13T00:00:00Z"
+symbol = "COLO-B"
+name = "Coloplast A/S"
+exchange = "XCSE"
+currency = "DKK"
 tick_size = 0.01
 lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "GMAB"
+name = "Genmab A/S"
+exchange = "XCSE"
+currency = "DKK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "DANSKE"
+name = "Danske Bank A/S"
+exchange = "XCSE"
+currency = "DKK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "MAERSK-B"
+name = "A.P. Moller - Maersk A/S"
+exchange = "XCSE"
+currency = "DKK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TRYG"
+name = "Tryg A/S"
+exchange = "XCSE"
+currency = "DKK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "PNDORA"
+name = "Pandora A/S"
+exchange = "XCSE"
+currency = "DKK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NETC"
+name = "Netcompany Group A/S"
+exchange = "XCSE"
+currency = "DKK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+
+# --- XSTO ---
+
+[[instruments]]
+symbol = "VOLV-B"
+name = "Volvo AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ERIC-B"
+name = "Telefonaktiebolaget LM Ericsson AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SEB-A"
+name = "Skandinaviska Enskilda Banken AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SWED-A"
+name = "Swedbank AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SHB-A"
+name = "Handelsbanken AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "EQT"
+name = "EQT AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "INVE-B"
+name = "Investor AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ATCO-A"
+name = "Atlas Copco AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ASSA-B"
+name = "Assa Abloy AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SAND"
+name = "Sandvik AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "EVO"
+name = "Evolution AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "HM-B"
+name = "H & M Hennes & Mauritz AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SECU-B"
+name = "Securitas AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TELIA"
+name = "Telia Company AB"
+exchange = "XSTO"
+currency = "SEK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+
+# --- XHEL ---
+
+[[instruments]]
+symbol = "NESTE"
+name = "Neste Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "NOKIA"
+name = "Nokia Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SAMPO"
+name = "Sampo Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "UPM"
+name = "UPM-Kymmene Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "FORTUM"
+name = "Fortum Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "STERV"
+name = "Stora Enso Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "METSO"
+name = "Metso Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "KNEBV"
+name = "Kone Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "WRT1V"
+name = "Wartsila Oyj Abp"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "TIETO"
+name = "TietoEVRY Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "KEMIRA"
+name = "Kemira Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "VALMT"
+name = "Valmet Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ELISA"
+name = "Elisa Oyj"
+exchange = "XHEL"
+currency = "EUR"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+
+# --- XICE ---
+
+[[instruments]]
+symbol = "ARION"
+name = "Arion banki hf."
+exchange = "XICE"
+currency = "ISK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "ISB"
+name = "Islandsbanki hf."
+exchange = "XICE"
+currency = "ISK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+
+[[instruments]]
+symbol = "SIMINN"
+name = "Siminn hf."
+exchange = "XICE"
+currency = "ISK"
+tick_size = 0.01
+lot_size = 1
+source = "initial-nordic-universe"
+as_of = "2026-12-13T00:00:00Z"
+

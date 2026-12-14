@@ -26,7 +26,7 @@ fn quote_options() -> MarketDataOptions {
     MarketDataOptions {
         url: "fixture".into(),
         api_key: None,
-        symbols: vec!["AAPL".into(), "MSFT".into()],
+        symbols: vec!["NOVO-B".into(), "DSV".into()],
         polling_interval_ms: 1,
     }
 }
