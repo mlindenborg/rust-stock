@@ -115,7 +115,11 @@ fn the_shipped_universe_is_nordic_and_fully_resolvable() {
     let rows = parse("config/instruments.toml");
 
     assert!(!rows.is_empty());
-    assert!(rows.len() >= 43, "expected a real universe, got {}", rows.len());
+    assert!(
+        rows.len() >= 43,
+        "expected a real universe, got {}",
+        rows.len()
+    );
 
     let allowlist = Allowlist::build(&rows).expect("the shipped universe must build");
     let coverage = allowlist.coverage();

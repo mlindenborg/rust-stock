@@ -99,6 +99,58 @@ cargo test                       # unit tests + tests/ integration tests
 cargo test --release             # same under release optimisation
 ```
 
+## Demo the virtual exchange
+
+A reviewer should be able to run the POC and see it work in under five minutes
+without reading any code. Three scenarios are committed as fixtures; each runs
+offline, needs no credentials, and submits no order to a real broker.
+
+```bash
+# +5% news reaction — two qualifying events, two orders, two open positions.
+cargo run --release -- --sim --fixture data/fixtures/demo_up_five.jsonl
+
+# -5% news reaction — same shape, different instruments and sentiment.
+cargo run --release -- --sim --fixture data/fixtures/demo_down_five.jsonl
+
+# A halt while a position is held — the simulator accepts the order but it
+# rests unfilled, so the position never closes.
+POC__ENABLE_VIRTUAL_EXCHANGE=true \
+  cargo run --release -- --sim --fixture data/fixtures/demo_halt.jsonl
+```
+
+The halt scenario is the honest one: a simulator with a halt does not fill the
+order, the position stays open, and the report says so rather than showing a
+fill that did not happen.
+
+Every run prints the same session report: each event's decision with its stable
+reason code, the orders placed, the positions opened and marked to the bid, and
+unrealised P&L normalised into DKK.
+
+### What a healthy run shows
+
+The decision, order and position lines are deterministic and are what a
+regression would trip:
+
+| Scenario | Decisions | Orders | Positions open |
+|---|---|---|---|
+| `demo_up_five.jsonl` | 2 BUY, 1 NO-BUY (`SENTIMENT_TOO_WEAK`) | 2 | 2 |
+| `demo_down_five.jsonl` | 2 BUY, 1 NO-BUY (`SENTIMENT_TOO_WEAK`) | 2 | 2 |
+| `demo_halt.jsonl` | 1 BUY | 1 | 1 |
+
+The latency line is **not** expected to be reproducible — it measures this
+machine, and a fresh long always starts negative because the venue already
+charged the spread and slippage on entry. Treat the decision, order and
+position counts as the assertion, and the latency numbers as indicative.
+
+`POC__ENABLE_VIRTUAL_EXCHANGE=true` swaps the simulator in for paper; the
+separator is `__`, and the trailing space in a shell `set` is a parsing error.
+The simulator's seeded price is the scenario's own, and `min_price` /
+`min_avg_daily_volume` stay unset (0.0) until the risk story reads them.
+
+**These are synthetic scenarios.** They demonstrate the execution and reporting
+path; they say nothing about profitability, and no live-readiness claim follows
+from them (addendum §2).
+
 Clean checkout from a fresh clone:
 
 ```bash

@@ -85,7 +85,10 @@ async fn paper_fills_at_the_limit_plus_bps_and_says_so() {
     // P1-7: slippage is adverse, but a limit fill may never exceed its own
     // limit. The raw slippage would be ~195.59775, above the limit, so it is
     // clamped rather than paid.
-    assert!((fill - 195.50).abs() < 1e-9, "a buy limit must not fill above itself, got {fill}");
+    assert!(
+        (fill - 195.50).abs() < 1e-9,
+        "a buy limit must not fill above itself, got {fill}"
+    );
     assert!(fill <= 195.50, "limit violated: {fill}");
     assert_eq!(ack.filled_quantity, 100);
 }

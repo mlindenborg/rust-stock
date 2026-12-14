@@ -47,11 +47,11 @@ async fn main() -> Result<()> {
     // Which venue the engine picked is logged by `Engine::new`, which is the only
     // place that knows. `enable_virtual_exchange` is read there, not here.
 
-    // Demo mode: one seeded scenario through the real engine, then a session
-    // report. This is the mode that shows the whole pipeline working without a
-    // network (SS-20).
+    // Demo mode: one scenario through the real engine, then a session report.
+    // `--fixture` picks which committed scenario; the default is the built-in
+    // seeded one (SS-20, SS-23).
     if cli.sim {
-        return run_sim(config).await;
+        return run_sim(config, cli.fixture.as_deref().map(std::path::PathBuf::from)).await;
     }
 
     // Capture-only mode: no engine, no orders, just capture + status report
@@ -116,13 +116,20 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Run the seeded demo scenario and print its session report (SS-20).
-async fn run_sim(config: AppConfig) -> Result<()> {
-    use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
+/// Run a demo scenario and print its session report (SS-20).
+///
+/// `fixture` selects a committed scenario file from `data/fixtures/`; `None`
+/// uses the built-in seeded scenario. The scenario's audience is the fixture's
+/// symbol list, so the quote feed subscribes to those and nothing else (SS-18).
+async fn run_sim(config: AppConfig, fixture: Option<std::path::PathBuf>) -> Result<()> {
+    use rust_news_trading_poc::sim::{Scenario, render};
 
-    tracing::info!("starting demo session (seeded scenario, in-memory feeds)");
+    let path =
+        fixture.unwrap_or_else(|| std::path::PathBuf::from("data/fixtures/strategy_replay.jsonl"));
+    tracing::info!(scenario = %path.display(), "starting demo session");
 
-    let (report, outcome) = run_scenario(config, &default_scenario()).await;
+    let scenario = Scenario::from_fixture(&path)?;
+    let (report, outcome) = rust_news_trading_poc::sim::run_scenario(config, &scenario).await;
 
     print!("{}", render(&report));
 

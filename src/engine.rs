@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::cache::InstrumentCache;
 use crate::clock::Mono;
 use crate::config::AppConfig;
-use crate::execution::{Broker, OrderManager, PaperBroker, VirtualExchange};
+use crate::execution::{Broker, OrderManager, PaperBroker};
 use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
@@ -86,6 +86,8 @@ pub struct Engine {
     /// the trading code is identical between paper, the virtual exchange
     /// (SS-19) and later a real adapter (SS-19 AC1).
     broker: std::sync::Arc<dyn Broker>,
+    /// The simulator, held so its state can be seeded when it is the venue.
+    simulator: Option<crate::execution::VirtualExchange>,
     /// Symbols whose exit could not be submitted, mapped to the attempt count.
     ///
     /// A position that cannot be sold is held open and flagged, never retried in
@@ -113,7 +115,7 @@ impl Engine {
         };
         // Selected before `config` moves into the struct, so there is exactly
         // one owner of it.
-        let broker = Self::select_broker(&config);
+        let (broker, simulator) = Self::select_broker(&config);
 
         let evaluator = Evaluator::new();
         let limits = RiskLimits::from_config(&config.risk);
@@ -149,6 +151,7 @@ impl Engine {
             audit: Arc::new(InMemoryAuditWriter::new()),
             audit_failures: 0,
             broker,
+            simulator,
             stalled_exits: HashMap::new(),
         }
     }
@@ -159,9 +162,14 @@ impl Engine {
     /// selects the deterministic simulator (SS-19); anything else is paper,
     /// which is also what a malformed simulator config falls back to — a broken
     /// stress-test setup must not silently become a different venue.
-    fn select_broker(config: &AppConfig) -> std::sync::Arc<dyn Broker> {
+    fn select_broker(
+        config: &AppConfig,
+    ) -> (
+        std::sync::Arc<dyn Broker>,
+        Option<crate::execution::VirtualExchange>,
+    ) {
         if !config.uses_virtual_exchange() {
-            return std::sync::Arc::new(PaperBroker::new("paper"));
+            return (std::sync::Arc::new(PaperBroker::new("paper")), None);
         }
 
         let sim_config = config.virtual_exchange.clone();
@@ -170,7 +178,7 @@ impl Engine {
                 %reason,
                 "invalid virtual-exchange config; falling back to paper"
             );
-            return std::sync::Arc::new(PaperBroker::new("paper"));
+            return (std::sync::Arc::new(PaperBroker::new("paper")), None);
         }
 
         tracing::info!(
@@ -178,7 +186,8 @@ impl Engine {
             reaction_pct = sim_config.reaction_pct,
             "virtual exchange simulator enabled: orders are simulated, not sent"
         );
-        std::sync::Arc::new(VirtualExchange::new(sim_config))
+        let simulator = crate::execution::VirtualExchange::new(sim_config);
+        (std::sync::Arc::new(simulator.clone()), Some(simulator))
     }
 
     /// The configuration this engine was built with.
@@ -233,6 +242,17 @@ impl Engine {
     #[must_use]
     pub fn broker_name(&self) -> &str {
         self.broker.name()
+    }
+
+    /// The simulator's venue object, when the simulator is the configured
+    /// broker.
+    ///
+    /// One caller by design: `sim::run_scenario` has to seed the simulator's
+    /// prices from the scenario, and the simulator is the only broker with state
+    /// a caller must set up. Delete this with that caller.
+    #[must_use]
+    pub fn broker_as_virtual_exchange(&self) -> Option<&crate::execution::VirtualExchange> {
+        self.simulator.as_ref()
     }
 
     /// Audit sink, so callers and tests can inspect what would have been written.
@@ -1206,7 +1226,7 @@ mod tests {
 
         // Seed the simulator's price before the engine owns it, so the first
         // order triggers the halt and the exit is refused.
-        let sim = VirtualExchange::new(config.virtual_exchange.clone());
+        let sim = crate::execution::VirtualExchange::new(config.virtual_exchange.clone());
         sim.set_price(Symbol("NOVO-B"), 100.0);
         let mut engine = Engine::new(config).with_broker(std::sync::Arc::new(sim));
         let symbol = Symbol("NOVO-B");

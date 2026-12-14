@@ -13,6 +13,7 @@
 //! quote rather than implying a round trip that did not happen.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use uuid::Uuid;
 
@@ -103,7 +104,16 @@ impl ScenarioEvent {
     }
 }
 
-/// The seeded scenario the demo runs.
+/// Why a scenario fixture could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum ScenarioError {
+    #[error("scenario fixture has a malformed line: {0}")]
+    MalformedLine(String),
+
+    #[error("scenario fixture could not be read: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 #[derive(Clone, Debug)]
 pub struct Scenario {
     events: Vec<ScenarioEvent>,
@@ -120,6 +130,70 @@ impl Scenario {
     #[must_use]
     pub fn events(&self) -> &[ScenarioEvent] {
         &self.events
+    }
+
+    /// Read a scenario from a JSON Lines fixture on disk.
+    ///
+    /// The fixture is the same format the replay harness reads, so a committed
+    /// demo scenario is replayed by exactly the code that replays production
+    /// data (SS-18, SS-23). A missing or malformed file is an error: a demo
+    /// must never silently fall back to a different scenario.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] when the file cannot be read, or
+    /// [`ScenarioError`] when it is not valid fixture JSON.
+    pub fn from_fixture(path: &Path) -> Result<Self, ScenarioError> {
+        let bytes = std::fs::read(path).map_err(|err| {
+            ScenarioError::Io(std::io::Error::other(format!("{}: {err}", path.display())))
+        })?;
+        Scenario::from_fixture_bytes(&bytes)
+    }
+
+    /// Parse a scenario from fixture bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScenarioError`] when a line is not a valid news event.
+    pub fn from_fixture_bytes(bytes: &[u8]) -> Result<Self, ScenarioError> {
+        let text = String::from_utf8_lossy(bytes);
+        let mut events = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let event: NewsEvent = serde_json::from_str(line)
+                .map_err(|err| ScenarioError::MalformedLine(err.to_string()))?;
+            events.push(event);
+        }
+        Ok(Self::from_events(events))
+    }
+
+    /// Build a scenario from replayed news events.
+    ///
+    /// Each event becomes the scenario's next step, priced at the quote live
+    /// when it arrives. The price comes from the caller: a scenario fixture
+    /// carries news only, so the price series is the deterministic replay
+    /// quote feed's job (SS-18).
+    fn from_events(events: Vec<NewsEvent>) -> Self {
+        Scenario {
+            events: events
+                .into_iter()
+                .map(|event| ScenarioEvent {
+                    symbol: event.symbol,
+                    headline: event.headline,
+                    sentiment: event.sentiment,
+                    sentiment_score: event.sentiment_score,
+                    category: event.category,
+                    confidence: event.confidence,
+                    // Priced so a 100-share order clears the notional cap in
+                    // `config/risk.toml`: the demo has to show a fill, not a
+                    // rejection.
+                    price: 50.0,
+                })
+                .collect(),
+        }
     }
 }
 
@@ -279,7 +353,15 @@ pub async fn run_scenario(
     let quote_feed: std::sync::Arc<dyn crate::feeds::MarketDataFeed> =
         std::sync::Arc::new(InMemoryQuoteFeed::new("demo-quotes", quotes));
 
+    // The virtual exchange needs a seeded price to fill anything, and the
+    // in-memory quote feed does not feed it. Seed from the scenario so the
+    // halt scenario can actually run (SS-19, SS-23).
     let mut engine = Engine::new(config);
+    if let Some(sim) = engine.broker_as_virtual_exchange() {
+        for event in &scenario.events {
+            sim.set_price(event.symbol, event.price);
+        }
+    }
     let venue = engine.broker_name().to_string();
     let result = engine.run(news_feed, quote_feed).await;
 
