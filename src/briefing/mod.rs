@@ -1,26 +1,42 @@
 //! Versioned, point-in-time [`CompanyBriefing`] contract (addendum 2 §2.3).
 //!
-//! This module is **types only**. The builder that computes `facts` and
-//! `reaction_stats` from price history is SS-27 (L3), the offline text-crunch
-//! pipeline is SS-28 (L4), and the `ArcSwap` snapshot plus refresh task are also
-//! SS-27. Nothing here reads a file or computes a statistical number.
+//! The contract types live in [`contracts`] and the raw inputs they are computed
+//! from live in [`history`]; [`build`] turns one into the other with pure
+//! arithmetic, and [`store`] holds the current generation behind an
+//! `ArcSwap` so that a refresh never blocks the scoring path.
 //!
-//! The two rules that shape the contract:
+//! The rule that shapes every module:
 //!
-//! 1. **Every number comes from code, never from a model.** A briefing is only
-//!    a carrier: `facts` and `reaction_stats` are computed deterministically
-//!    before the briefing exists, and `text` is never allowed to influence a
-//!    number. That is why `text` fields are capped by word count and must cite
-//!    their sources.
-//! 2. **Point-in-time.** `as_of` is mandatory and a briefing is only ever valid
-//!    for the instant it was frozen at. A replay at time T must use the version
-//!    that existed at T (SS-27); nothing in this module caches or mutates a
-//!    briefing after construction.
+//! **Every number comes from code, never from a model.** A briefing is only a
+//! carrier. `facts` and `reaction_stats` are computed deterministically from
+//! price history before the briefing exists, and `text` is never allowed to
+//! influence a number. That is why `text` fields are capped by word count and
+//! must cite their sources.
+//!
+//! **Point-in-time.** `as_of` is mandatory, and a briefing is only ever valid
+//! for the instant it was frozen at. A replay at time T must use the version
+//! that existed at T; [`build::filter_history`] is the single place where that
+//! rule is enforced, so it cannot be half-applied.
 
+pub mod build;
 pub mod contracts;
+pub mod history;
+pub mod store;
 
+pub use build::{
+    ATR_WINDOW_DAYS, FxToUsd, InstrumentHistory, REACTION_LOOKBACK_DAYS, adv_usd, atr_pct,
+    avg_spread_bps, classify_liquidity, classify_market_cap, compute_facts, compute_reaction_stats,
+    daily_bar_is_available, days_to_next_earnings, filter_history, percentile_stats,
+};
 pub use contracts::{
     BriefingError, BriefingFacts, BriefingProvenance, BriefingText, CompanyBriefing, EventType,
     LiquidityTier, MAX_BRIEFING_TOKENS, MIN_REACTION_SAMPLE, MarketCapTier, ReactionStat,
-    SCHEMA_VERSION,
+    SCHEMA_VERSION, approx_tokens,
+};
+pub use history::{
+    DailyBar, EventOutcome, HistoryError, HistorySource, InstrumentMeta, QuoteSnapshot,
+};
+pub use store::{
+    BriefingSet, BriefingStore, BriefingStoreError, RefreshError, build_generation, generation_id,
+    refresh_generation,
 };

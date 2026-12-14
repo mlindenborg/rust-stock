@@ -22,7 +22,7 @@
 //! | [`venues`] | Venue profiles: MIC, sessions, tick and lot-size rules (SS-10) |
 //! | [`fx`] | FX rates into the base currency, with staleness (SS-10) |
 //! | [`cache`] | Instrument reference data and precomputed feature snapshots |
-//! | [`briefing`] | Versioned point-in-timestamp `CompanyBriefing` contract (SS-26) |
+//! | [`briefing`] | `CompanyBriefing` contract, its code-computed builder, and the lock-free store (SS-26, SS-27) |
 //! | [`scoring`] | Score request/outcome contract across the scoring seam (SS-26) |
 //! | [`strategy`] | Symbol resolution, event qualification, deterministic evaluation |
 //! | [`risk`] | Hard sizing limits, pre-trade market checks, circuit breaker |
@@ -62,7 +62,9 @@ pub mod universe;
 /// Venue profiles: MIC, sessions, tick and lot-size rules (SS-10).
 pub mod venues;
 
-pub use briefing::{CompanyBriefing, EventType, MAX_BRIEFING_TOKENS, SCHEMA_VERSION};
+pub use briefing::{
+    BriefingStore, CompanyBriefing, EventType, MAX_BRIEFING_TOKENS, SCHEMA_VERSION,
+};
 pub use config::{AppConfig, CliConfig, ConfigValidationError, TradingMode};
 pub use engine::Engine;
 pub use execution::{Broker, PaperBroker, VirtualExchange, VirtualExchangeConfig};

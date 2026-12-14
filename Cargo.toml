@@ -67,6 +67,11 @@ thiserror = "2"                             # typed error enums
 anyhow = "1"                                # main() error handling
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# Lock-free snapshot swap for the briefing store (SS-27): a background refresh
+# publishes a whole new snapshot while the scoring path reads the current one
+# without taking a lock, so a refresh can never block or delay a scorer read.
+arc-swap = "1.9.5"
+
 [dev-dependencies]
 criterion = "0.5"
 tempfile = "3"
