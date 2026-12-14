@@ -37,7 +37,8 @@ polling_interval_ms = 1000
 [feeds.quotes]
 url = "wss://stream.example.com/quotes"
 api_key = ""                      # set via QUOTE_API_KEY, never here
-symbols = ["AAPL", "MSFT"]
+# Quote symbols for the replay feed: must match the fixture being replayed.
+symbols = ["NOVO-B", "DSV", "NESTE"]
 
 [latency_targets]
 p95_ms = 1000                     # spec target: p95 <= 1s
