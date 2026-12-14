@@ -3,20 +3,29 @@
 //! Wires configuration, telemetry and the two feeds into [`Engine`], then runs.
 //! Every failure is a hard stop: the POC is allowed to refuse to start.
 //!
-//! Supports two modes:
+//! Supports three modes:
 //! - Normal: full engine with order submission (default)
 //! - Capture-only: feeds + capture layer + status report, no orders (--capture-only)
+//! - Briefing view: render the briefings a history fixture would produce, with
+//!   no engine, no feeds and no orders (--briefing, SS-42)
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use tokio::time::Instant;
 
+use rust_news_trading_poc::briefing::{
+    BriefingProvenance, BriefingStore, BriefingText, BriefingView, FixtureHistory, HistorySource,
+    MIN_REACTION_SAMPLE, build_generation,
+};
 use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
+use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
+use rust_news_trading_poc::venues::VenueMic;
 use rust_news_trading_poc::{
     AppConfig, CliConfig, DeterministicQuoteFeed, Engine, FixtureNewsFeed, HttpPollFeed,
     HttpQuoteFeed, MarketDataFeed, MarketDataOptions, NewsFeed, NewsFeedOptions, VERSION,
@@ -52,6 +61,18 @@ async fn main() -> Result<()> {
     // seeded one (SS-20, SS-23).
     if cli.sim {
         return run_sim(config, cli.fixture.as_deref().map(std::path::PathBuf::from)).await;
+    }
+
+    // Briefing view: build briefings from a history fixture and render them
+    // (SS-42). No engine, no feeds, no orders — the point is to make the
+    // briefing checkable, so the whole thing runs in milliseconds offline.
+    if let Some(path) = cli.briefing.as_deref() {
+        return run_briefing_view(
+            path,
+            cli.as_of.as_deref(),
+            cli.briefing_instrument.as_deref(),
+        )
+        .await;
     }
 
     // Capture-only mode: no engine, no orders, just capture + status report
@@ -121,6 +142,99 @@ async fn main() -> Result<()> {
 /// `fixture` selects a committed scenario file from `data/fixtures/`; `None`
 /// uses the built-in seeded scenario. The scenario's audience is the fixture's
 /// symbol list, so the quote feed subscribes to those and nothing else (SS-18).
+/// Build and render briefings from a history fixture (SS-42 / W6).
+///
+/// Point-in-time is the whole feature: the `as_of` passed on the command line is
+/// the instant the briefings claim to describe, and the build filters history to
+/// it. Two different `--as-of` values therefore produce two different briefings,
+/// which is the acceptance criterion.
+async fn run_briefing_view(
+    path: &str,
+    as_of: Option<&str>,
+    instrument: Option<&str>,
+) -> Result<()> {
+    // Defaults to now, which is right for a live viewer and wrong for a replay;
+    // the flag exists so a replay can pin the instant.
+    let as_of: DateTime<Utc> = match as_of {
+        Some(raw) => DateTime::parse_from_rfc3339(raw)
+            .with_context(|| format!("--as-of {raw} is not an RFC 3339 timestamp"))?
+            .with_timezone(&Utc),
+        None => Utc::now(),
+    };
+
+    let history = FixtureHistory::load(path)
+        .with_context(|| format!("failed to load briefing history from {path}"))?;
+
+    let mut instruments = history.instruments().await;
+    if let Some(raw) = instrument {
+        let want = parse_instrument_id(raw)
+            .with_context(|| format!("--briefing-instrument {raw} is not a VENUE.TICKER id"))?;
+        instruments.retain(|id| id == &want);
+        if instruments.is_empty() {
+            bail!("no briefing available for {raw} in {path}");
+        }
+    }
+    if instruments.is_empty() {
+        bail!("the history fixture {path} carries no instruments");
+    }
+
+    // A viewer that writes its own provenance would be a viewer nobody can
+    // trust, so the placeholder says so out loud rather than passing as real.
+    let provenance = BriefingProvenance {
+        source_doc_ids: vec![format!("history-fixture:{path}")],
+        crunch_model: "NOT-AVAILABLE: L4 owns the text-crunch pipeline".to_string(),
+        crunch_prompt_version: "n/a".to_string(),
+        code_version: "ss-42@viewer".to_string(),
+    };
+    let text = BriefingText::default();
+
+    let set = build_generation(&history, &instruments, as_of, &provenance, &text)
+        .await
+        .context("no instrument in the fixture produced a usable briefing")?;
+
+    let store = BriefingStore::new();
+    store.load(set);
+
+    let view = BriefingView::of_store(&store);
+    print!("{view}");
+
+    // A trailing summary that makes the point of the view unmistakable: these
+    // numbers are the ones a decision would rest on, and each has a sample size.
+    let generation = store.generation();
+    let total: usize = generation
+        .values()
+        .map(|b| b.reaction_stats.values().map(|s| s.n).sum::<usize>())
+        .sum();
+    let thin: usize = generation
+        .values()
+        .map(|b| b.low_confidence_event_types().len())
+        .sum();
+    println!(
+        "--- {} briefing(s) as of {} | {} reaction observation(s) | {} low-confidence event type(s) (< {MIN_REACTION_SAMPLE} samples) ---",
+        generation.len(),
+        as_of.to_rfc3339(),
+        total,
+        thin
+    );
+    Ok(())
+}
+
+/// Parse `VENUE.TICKER` into an [`InstrumentId`].
+///
+/// Split on the **first** dot only, because a ticker can itself contain one
+/// (`NOVO-B.CO`). A bare ticker with no venue is rejected: identity without a
+/// venue is the ambiguity SS-10 removed.
+fn parse_instrument_id(raw: &str) -> Option<InstrumentId> {
+    let (mic, ticker) = raw.split_once('.')?;
+    if mic.is_empty() || ticker.is_empty() {
+        return None;
+    }
+    Some(InstrumentId {
+        venue_mic: mic.trim().parse::<VenueMic>().ok()?,
+        ticker: ticker.trim().to_string(),
+    })
+}
+
 async fn run_sim(config: AppConfig, fixture: Option<std::path::PathBuf>) -> Result<()> {
     use rust_news_trading_poc::sim::{Scenario, render};
 

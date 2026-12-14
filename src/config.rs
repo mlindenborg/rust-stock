@@ -657,6 +657,23 @@ pub struct CliConfig {
     /// No network, no broker, no capital (SS-20).
     #[arg(long, default_value_t = false)]
     pub sim: bool,
+
+    /// Render the briefings built from a history fixture, then exit (SS-42).
+    ///
+    /// Point-in-time: the briefing shown is the one that existed at `--as-of`,
+    /// not the one that exists now. Use with `--as-of`.
+    #[arg(long, value_name = "PATH")]
+    pub briefing: Option<String>,
+
+    /// Point-in-time instant for `--briefing`, as an RFC 3339 timestamp.
+    /// Defaults to now, which is the only sensible default for a live viewer
+    /// and the wrong default for a replay (SS-42).
+    #[arg(long, value_name = "RFC3339")]
+    pub as_of: Option<String>,
+
+    /// Restrict `--briefing` to one instrument, as `VENUE.TICKER` (SS-42).
+    #[arg(long, value_name = "VENUE.TICKER")]
+    pub briefing_instrument: Option<String>,
 }
 
 impl AppConfig {

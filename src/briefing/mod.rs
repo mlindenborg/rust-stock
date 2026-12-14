@@ -20,8 +20,10 @@
 
 pub mod build;
 pub mod contracts;
+pub mod fixture;
 pub mod history;
 pub mod store;
+pub mod view;
 
 pub use build::{
     ATR_WINDOW_DAYS, FxToUsd, InstrumentHistory, REACTION_LOOKBACK_DAYS, adv_usd, atr_pct,
@@ -33,6 +35,7 @@ pub use contracts::{
     LiquidityTier, MAX_BRIEFING_TOKENS, MIN_REACTION_SAMPLE, MarketCapTier, ReactionStat,
     SCHEMA_VERSION, approx_tokens,
 };
+pub use fixture::{FixtureHistory, HistoryRow};
 pub use history::{
     DailyBar, EventOutcome, HistoryError, HistorySource, InstrumentMeta, QuoteSnapshot,
 };
@@ -40,3 +43,4 @@ pub use store::{
     BriefingSet, BriefingStore, BriefingStoreError, RefreshError, build_generation, generation_id,
     refresh_generation,
 };
+pub use view::BriefingView;

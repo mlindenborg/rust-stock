@@ -181,6 +181,14 @@ pub enum HistoryError {
 
     #[error("no usable rows remain for {instrument} after filtering")]
     NoUsableData { instrument: String },
+
+    /// A fixture row could not be parsed (SS-42).
+    #[error("history fixture line {line} is not valid: {reason}")]
+    BadFixture { line: usize, reason: String },
+
+    /// A fixture file could not be read (SS-42).
+    #[error("history fixture {path} is unreadable: {reason}")]
+    UnreadableFixture { path: String, reason: String },
 }
 
 /// Whether a bar is structurally usable at all.
