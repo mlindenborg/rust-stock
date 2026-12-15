@@ -25,6 +25,7 @@ use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
 use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
+use rust_news_trading_poc::telemetry::server::MetricsServerConfig;
 use rust_news_trading_poc::venues::VenueMic;
 use rust_news_trading_poc::{
     AppConfig, CliConfig, DeterministicQuoteFeed, Engine, FixtureNewsFeed, HttpPollFeed,
@@ -59,6 +60,12 @@ async fn main() -> Result<()> {
     // Demo mode: one scenario through the real engine, then a session report.
     // `--fixture` picks which committed scenario; the default is the built-in
     // seeded one (SS-20, SS-23).
+    // SS-38: `--serve-metrics` implies `--sim` — run the demo session, fold its
+    // numbers into a registry, then serve that registry until interrupted.
+    if let Some(addr) = cli.serve_metrics.as_deref() {
+        return run_serve_metrics(config, addr, cli.serve_duration_secs).await;
+    }
+
     if cli.sim {
         return run_sim(config, cli.fixture.as_deref().map(std::path::PathBuf::from)).await;
     }
@@ -233,6 +240,73 @@ fn parse_instrument_id(raw: &str) -> Option<InstrumentId> {
         venue_mic: mic.trim().parse::<VenueMic>().ok()?,
         ticker: ticker.trim().to_string(),
     })
+}
+
+/// Run a demo session, then serve its metrics for a while (SS-38).
+///
+/// The registry is built from the session report, which is a **snapshot** taken
+/// after the run, not a live feed — the engine's own registry is private. That
+/// is recorded on the story and in the README rather than implied.
+async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) -> Result<()> {
+    use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
+
+    let bind: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("--serve-metrics {addr} is not a HOST:PORT address"))?;
+
+    // Validate the bind *before* running the scenario, so a bad address fails in
+    // a second rather than after a full session.
+    let server_config = MetricsServerConfig {
+        bind,
+        ..Default::default()
+    };
+    server_config.validate().context("metrics bind refused")?;
+
+    tracing::info!(%bind, "running demo session before serving metrics");
+
+    let (report, outcome) = run_scenario(config, &default_scenario()).await;
+    match outcome {
+        Ok(()) => {}
+        // Report what was decided, then stop: serving metrics for a session that
+        // failed would present a broken run as a healthy one.
+        Err(err) => {
+            print!("{}", render(&report));
+            return Err(err).context("demo session failed before metrics could be served");
+        }
+    }
+
+    let registry = report.to_metric_registry();
+    tracing::info!(
+        decisions = report.decisions.len(),
+        orders = report.orders.len(),
+        open_positions = report.positions.len(),
+        "demo session complete; serving its metrics"
+    );
+
+    let shared = Arc::new(std::sync::RwLock::new(registry));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+
+    let serving = tokio::spawn(rust_news_trading_poc::telemetry::server::serve(
+        server_config,
+        Arc::clone(&shared),
+        shutdown_rx,
+    ));
+
+    println!("serving metrics on http://{bind}/metrics (Ctrl-C to stop)");
+
+    if duration_secs == 0 {
+        let _ = tokio::signal::ctrl_c().await;
+    } else {
+        tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+    }
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .context("metrics server task ended unexpectedly")?
+        .context("metrics server failed")?;
+
+    Ok(())
 }
 
 async fn run_sim(config: AppConfig, fixture: Option<std::path::PathBuf>) -> Result<()> {

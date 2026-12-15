@@ -341,6 +341,49 @@ An order must clear, in order: `strategy::Evaluator` → `risk::RiskLimits`
 `execution::OrderManager` → `execution::idempotency` (a retry cannot double-fill)
 → `risk::CircuitBreaker` (three consecutive venue failures open a 60-second stop).
 
+## Metrics endpoint
+
+The registry already rendered Prometheus text; this exposes it over HTTP.
+
+```bash
+# Run a demo session, then serve its metrics until Ctrl-C.
+cargo run --release -- --serve-metrics 127.0.0.1:9090
+
+# Or serve for a fixed window, which is what a scripted check wants.
+cargo run --release -- --serve-metrics 127.0.0.1:9090 --serve-duration-secs 30
+
+# Scrape it.
+curl http://127.0.0.1:9090/metrics
+```
+
+Two routes, no others: `/metrics` and `/healthz`. A `Prometheus` data source
+pointing at that URL, plus the committed dashboard in `grafana/`, is the whole
+observability surface.
+
+**It is a session snapshot, not a live feed.** The demo session runs first and
+its numbers are folded into a registry the endpoint serves afterwards. The
+engine's own `MetricRegistry` is private with no accessor, so publishing into it
+mid-run means changing the engine's field type — a change to `src/engine.rs`,
+tracked separately and not claimed here. `decisions_total`, `orders_total`,
+`open_positions` and the session's latency percentiles are real figures from the
+run, so a scrape is not empty.
+
+**Write actions: none.** Only `GET` is answered; a `POST` gets a `400` rather
+than being treated as a scrape. The endpoint binds loopback or a private network
+only, and refuses a public bind unless it is explicitly allowed. W7 owns the
+access-control review.
+
+**No web dependency.** The transport is a hand-rolled HTTP/1.1 server on tokio's
+`TcpListener` — one route serving one file did not justify `axum` and its
+transitive surface. Prometheus's scraper speaks a small, stable subset of
+HTTP/1.1 and that subset is what is implemented.
+
+A test guards the dashboard: every panel's PromQL must resolve to a metric this
+build emits, and the dashboard may not contain a write action. The first of
+those caught a live bug — the help-text table was misaligned by one, so a scrape
+described `realized_pnl_net` as "Feed reconnects". Nothing failed at the time:
+the two tables were the same length, so the existing length check passed.
+
 ## Audit and latency instrumentation
 
 ### What the audit store is, and is not

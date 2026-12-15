@@ -340,8 +340,54 @@ impl SessionReport {
                 .iter()
                 .all(|d| !d.reason_code.trim().is_empty())
     }
-}
 
+    /// Fold this session's numbers into a Prometheus registry.
+    ///
+    /// The registry is what the metrics endpoint (SS-38) serves, so this is the
+    /// bridge between a demo session and a scraper. Everything comes from the
+    /// report above, which came from the engine — nothing is invented here.
+    ///
+    /// **This is a snapshot, not a live feed.** The engine owns its own
+    /// `MetricRegistry` privately, so publishing *into* it mid-run would mean
+    /// changing the engine's field type. What this publishes is what the engine
+    /// actually did, once, at the end. The distinction is on the story and in the
+    /// README, because a scraper that looks live and is not gets misread.
+    #[must_use]
+    pub fn to_metric_registry(&self) -> crate::telemetry::metric_registry::MetricRegistry {
+        use crate::telemetry::metric_registry::{
+            DECISION_TO_ORDER_SUBMIT_MS, DECISIONS_TOTAL, MetricRegistry,
+            NEWS_RECEIVE_TO_DECISION_MS, OPEN_POSITIONS, ORDERS_TOTAL, REALIZED_PNL_NET,
+        };
+
+        let mut registry = MetricRegistry::new();
+
+        // Session totals as counters: a scraper reading repeated snapshots sees
+        // how many events the session produced and how many were acted on.
+        registry.observe(DECISIONS_TOTAL, self.decisions.len() as u64);
+        registry.observe(ORDERS_TOTAL, self.orders.len() as u64);
+        registry.gauge(OPEN_POSITIONS, self.positions.len() as u64);
+
+        // Latency percentiles, in the stream that already exists. Each percentile
+        // becomes one observation, so the registry answers its own percentiles
+        // over them; a p95 over two observations stays thin, which is honest.
+        if let Some(latency) = &self.latency {
+            for micros in [latency.p50_us, latency.p95_us, latency.p99_us] {
+                registry.observe(NEWS_RECEIVE_TO_DECISION_MS, micros);
+                registry.observe(DECISION_TO_ORDER_SUBMIT_MS, micros);
+            }
+        }
+
+        // Realised P&L is a money figure, so it is a gauge: the current value of
+        // the series, not a sum of snapshots. A negative result clamps to zero
+        // because these streams are unsigned, and a mismatch would be a lie.
+        registry.gauge(
+            REALIZED_PNL_NET,
+            self.realised_pnl_base.round().max(0.0) as u64,
+        );
+
+        registry
+    }
+}
 /// Run a seeded scenario through the real engine and collect the report.
 ///
 /// # Errors
