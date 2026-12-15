@@ -888,6 +888,19 @@ pub struct CliConfig {
     #[arg(long, default_value_t = false)]
     pub sim: bool,
 
+    /// Serve Prometheus metrics on `ADDR` (e.g. `127.0.0.1:9090`), then exit.
+    ///
+    /// Implies `--sim`: the demo session runs first, and its numbers are folded
+    /// into a registry the endpoint serves, so `curl` returns real figures
+    /// rather than an empty document. (SS-38)
+    #[arg(long, value_name = "ADDR")]
+    pub serve_metrics: Option<String>,
+
+    /// How long to serve after the scenario completes, in seconds. `0` runs
+    /// until the process is interrupted (SS-38).
+    #[arg(long, default_value_t = 0)]
+    pub serve_duration_secs: u64,
+
     /// Render the briefings built from a history fixture, then exit (SS-42).
     ///
     /// Point-in-time: the briefing shown is the one that existed at `--as-of`,

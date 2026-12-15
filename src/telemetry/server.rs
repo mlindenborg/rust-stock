@@ -1,0 +1,634 @@
+//! A minimal HTTP/1.1 metrics endpoint (story SS-38 / W2).
+//!
+//! `MetricRegistry::render_prometheus` already emits scrape-compatible text and
+//! `write_snapshot` already writes it to a file. What is missing is a
+//! **transport**: nothing serves it, so a Prometheus scraper or a Grafana data
+//! source has nothing to talk to. This module supplies exactly that and nothing
+//! else.
+//!
+//! ## Why no web framework
+//!
+//! The repo rule is *no new web dependency before the code that uses it exists*.
+//! The code that would use one now does, but it uses one route for one file. A
+//! hand-rolled HTTP/1.1 server is ~150 lines with no dependency, no transitive
+//! surface, and no version to audit; `axum` plus its dependencies would be
+//! orders of magnitude more. Prometheus's own scraper speaks a small, stable
+//! subset of HTTP/1.1, and that subset is what is implemented.
+//!
+//! ## What it deliberately does not do
+//!
+//! - No TLS. Bind to loopback or a private network; W7 owns the access-control
+//!   enforcement, and this module only refuses to bind somewhere obviously
+//!   wrong.
+//! - No POST, no PUT, no parameters, no body parsing. The only write action in
+//!   the whole system is the sandbox injector (W4), and it is not here.
+//! - No keep-alive, no chunked encoding, no HEAD. A scrape client is satisfied.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::RwLock;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::metric_registry::MetricRegistry;
+
+/// Route served on `/metrics`.
+pub const METRICS_PATH: &str = "/metrics";
+/// Route served on `/healthz`.
+pub const HEALTHZ_PATH: &str = "/healthz";
+
+/// The Prometheus text exposition `Content-Type`.
+///
+/// The `version` parameter matters: a scraper that does not recognise the
+/// content type will refuse the payload, so it is carried explicitly.
+const EXPOSITION_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Where the endpoint listens, and whether it may leave loopback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetricsServerConfig {
+    /// Address to bind. Loopback by default is a *choice*, enforced in code by
+    /// [`MetricsServerConfig::validate`].
+    pub bind: SocketAddr,
+    /// Allow a bind that is neither loopback nor a private (RFC1918) address.
+    ///
+    /// Defaults to false. Setting it true is the decision a VPN deployment
+    /// makes explicitly, and it is logged loudly when used.
+    pub allow_public_bind: bool,
+}
+
+impl Default for MetricsServerConfig {
+    fn default() -> Self {
+        Self {
+            // 9090 is the Prometheus default scrape port, so a reviewer who
+            // already runs Prometheus needs no config change.
+            bind: SocketAddr::from(([127, 0, 0, 1], 9090)),
+            allow_public_bind: false,
+        }
+    }
+}
+
+impl MetricsServerConfig {
+    /// Whether the bind address is loopback or inside a private network.
+    ///
+    /// A private range is the "VPN" case from the handover: a 10/8, 172.16/12 or
+    /// 192.168/16 deployment is reachable only inside that network.
+    #[must_use]
+    pub fn is_loopback_or_private(&self) -> bool {
+        let ip = self.bind.ip();
+        if ip.is_loopback() {
+            return true;
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private(),
+            // IPv6 unique-local (fc00::/7) is the closest analogue to RFC1918.
+            std::net::IpAddr::V6(v6) => {
+                let first = v6.segments()[0];
+                (0xfc00..=0xfdff).contains(&first)
+            }
+        }
+    }
+
+    /// Reject a bind that would expose metrics to the internet by accident.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsServerError::PublicBindRefused`] when the address is neither
+    /// loopback nor private and the override was not set explicitly.
+    pub fn validate(&self) -> Result<(), MetricsServerError> {
+        if self.is_loopback_or_private() {
+            return Ok(());
+        }
+        if self.allow_public_bind {
+            return Ok(());
+        }
+        Err(MetricsServerError::PublicBindRefused {
+            bind: self.bind.to_string(),
+        })
+    }
+}
+
+/// What can go wrong starting or running the endpoint.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum MetricsServerError {
+    #[error("refusing to bind {bind} to a public address; pass allow_public_bind to override")]
+    PublicBindRefused { bind: String },
+
+    #[error("could not bind {bind}: {reason}")]
+    BindFailed { bind: String, reason: String },
+
+    #[error("metrics server task ended: {reason}")]
+    ServingFailed { reason: String },
+}
+
+/// Serve `registry` on `config.bind` until `shutdown` fires.
+///
+/// The registry is shared behind an `RwLock`, and the lock is held only for the
+/// duration of a render — never across a socket write. A client that reads
+/// slowly therefore cannot stall the engine's metrics writers.
+///
+/// # Errors
+///
+/// [`MetricsServerError`] for a refused bind, an I/O failure, or a shutdown
+/// signal that arrives with no error of its own.
+pub async fn serve(
+    config: MetricsServerConfig,
+    registry: Arc<RwLock<MetricRegistry>>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), MetricsServerError> {
+    config.validate()?;
+
+    if config.allow_public_bind && !config.is_loopback_or_private() {
+        tracing::warn!(
+            bind = %config.bind,
+            "metrics endpoint bound to a public address; this was explicitly allowed"
+        );
+    }
+
+    let listener =
+        TcpListener::bind(config.bind)
+            .await
+            .map_err(|e| MetricsServerError::BindFailed {
+                bind: config.bind.to_string(),
+                reason: e.to_string(),
+            })?;
+
+    tracing::info!(
+        bind = %config.bind,
+        path = METRICS_PATH,
+        "metrics endpoint serving"
+    );
+
+    loop {
+        tokio::select! {
+            // A shutdown signal is a clean exit, not a failure.
+            _ = &mut shutdown => {
+                tracing::info!("metrics endpoint stopping");
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted.map_err(|e| MetricsServerError::ServingFailed {
+                    reason: e.to_string(),
+                })?;
+                let registry = Arc::clone(&registry);
+                // One task per connection: a slow reader must not delay the
+                // next scrape, and a scraper that vanishes mid-read must not
+                // take the accept loop with it.
+                tokio::spawn(async move {
+                    if let Err(err) = handle_connection(stream, &registry, peer).await {
+                        tracing::debug!(%peer, %err, "metrics connection failed");
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Read one request, write one response, close.
+async fn handle_connection(
+    mut stream: TcpStream,
+    registry: &RwLock<MetricRegistry>,
+    peer: SocketAddr,
+) -> Result<(), MetricsServerError> {
+    // A request line plus headers fits comfortably here. Anything larger is not
+    // a scrape client, and refusing it is the correct answer.
+    let mut buffer = [0u8; 4096];
+    let read = stream
+        .read(&mut buffer)
+        .await
+        .map_err(|e| MetricsServerError::ServingFailed {
+            reason: e.to_string(),
+        })?;
+    if read == 0 {
+        return Ok(());
+    }
+
+    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+    let Some(path) = request_path(&request) else {
+        return respond(&mut stream, 400, "text/plain", "malformed request\n", peer).await;
+    };
+
+    match path.as_str() {
+        METRICS_PATH => {
+            // The lock is taken and released inside the render; the string is
+            // then written with no lock held.
+            let body = registry
+                .read()
+                .map_err(|_| MetricsServerError::ServingFailed {
+                    reason: "metric registry poisoned".to_string(),
+                })?
+                .render_prometheus();
+            respond(&mut stream, 200, EXPOSITION_CONTENT_TYPE, &body, peer).await
+        }
+        HEALTHZ_PATH => respond(&mut stream, 200, "text/plain", "ok\n", peer).await,
+        _ => {
+            respond(
+                &mut stream,
+                404,
+                "text/plain",
+                &format!("not found; try {METRICS_PATH}\n"),
+                peer,
+            )
+            .await
+        }
+    }
+}
+
+/// The path from a request line, if it is a well-formed `GET`.
+///
+/// Only `GET` is honoured: a metrics endpoint has no writes, and answering a
+/// `POST` as though it were a scrape is how a debug endpoint becomes an
+/// actuator.
+fn request_path(request: &str) -> Option<String> {
+    let line = request.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?;
+    if method != "GET" {
+        return None;
+    }
+    // Strip a query string: a scraper may add `?x=1` for cache-busting.
+    let target = parts.next()?;
+    Some(target.split('?').next().unwrap_or(target).to_string())
+}
+
+/// Write one HTTP/1.1 response with `Content-Length` and close.
+async fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    peer: SocketAddr,
+) -> Result<(), MetricsServerError> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    // Each step is awaited separately rather than chained: `and_then` over an
+    // awaited `Result` produces a `Result` that is then `.await`ed again, which
+    // does not type. Writing them out makes the error path identical for all
+    // three writes without a combinator puzzle.
+    if let Err(e) = stream.write_all(head.as_bytes()).await {
+        return Err(MetricsServerError::from_io(e, peer));
+    }
+    if let Err(e) = stream.write_all(body.as_bytes()).await {
+        return Err(MetricsServerError::from_io(e, peer));
+    }
+    if let Err(e) = stream.flush().await {
+        return Err(MetricsServerError::from_io(e, peer));
+    }
+    Ok(())
+}
+
+/// Map a socket error to the server error, logging the peer it happened on.
+impl MetricsServerError {
+    fn from_io(e: std::io::Error, peer: SocketAddr) -> Self {
+        tracing::debug!(%peer, %e, "metrics response write failed");
+        MetricsServerError::ServingFailed {
+            reason: e.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::metric_registry::{NEWS_RECEIVE_TO_DECISION_MS, QUEUE_DEPTH};
+
+    fn config_with(port: u16) -> MetricsServerConfig {
+        MetricsServerConfig {
+            bind: SocketAddr::from(([127, 0, 0, 1], port)),
+            allow_public_bind: false,
+        }
+    }
+
+    fn populated_registry() -> Arc<RwLock<MetricRegistry>> {
+        let mut registry = MetricRegistry::new();
+        registry.observe(NEWS_RECEIVE_TO_DECISION_MS, 1_200);
+        registry.observe(NEWS_RECEIVE_TO_DECISION_MS, 2_400);
+        registry.gauge(QUEUE_DEPTH, 7);
+        Arc::new(RwLock::new(registry))
+    }
+
+    /// A scrape, over a real socket, as `curl` would perform it.
+    async fn scrape(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .expect("connect");
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .expect("write");
+        stream.flush().await.expect("flush");
+
+        let mut response = String::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = stream.read(&mut buffer).await.expect("read");
+            if read == 0 {
+                break;
+            }
+            response.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        response
+    }
+
+    /// AC1: `curl` against the endpoint returns valid exposition text.
+    #[tokio::test]
+    async fn a_scrape_returns_prometheus_exposition_text() {
+        let registry = populated_registry();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+
+        let port = 19_091;
+        let config = config_with(port);
+        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+
+        // Bind before scraping, so a slow CI does not race the connection.
+        let mut attempts = 0;
+        let response = loop {
+            attempts += 1;
+            if attempts > 50 {
+                panic!("metrics endpoint never became reachable");
+            }
+            match TcpStream::connect(config.bind).await {
+                Ok(_) => break scrape(port, METRICS_PATH).await,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let _ = shutdown_tx.send(());
+        server.await.expect("server task").expect("serving");
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "got: {response}");
+        assert!(
+            response.contains("Content-Type: text/plain; version=0.0.4"),
+            "a scraper refuses an unrecognised content type: {response}"
+        );
+        // The registry's own numbers, not an empty document.
+        assert!(response.contains("news_receive_to_decision_ms"));
+        assert!(response.contains("news_receive_to_decision_ms_count 2"));
+        assert!(response.contains("queue_depth 7"));
+    }
+
+    /// AC1, second half: the body is parseable, not merely non-empty.
+    #[tokio::test]
+    async fn the_exposition_body_parses_as_metric_lines() {
+        let registry = populated_registry();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+
+        let port = 19_092;
+        let config = config_with(port);
+        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+
+        let mut attempts = 0;
+        let response = loop {
+            attempts += 1;
+            if attempts > 50 {
+                panic!("metrics endpoint never became reachable");
+            }
+            match TcpStream::connect(config.bind).await {
+                Ok(_) => break scrape(port, METRICS_PATH).await,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let _ = shutdown_tx.send(());
+        server.await.expect("server task").expect("serving");
+
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .expect("a response has a body");
+        // Content-Length must match the body, or a scraper reads short.
+        let declared = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .expect("Content-Length is present");
+        assert_eq!(
+            declared.trim(),
+            body.len().to_string(),
+            "Content-Length must match the body exactly"
+        );
+
+        // Every non-comment line is `name[{labels}] value`.
+        let parsed: Vec<(&str, f64)> = body
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|line| {
+                let (name, value) = line.rsplit_once(' ').expect("name and value");
+                (name, value.parse::<f64>().expect("value is a number"))
+            })
+            .collect();
+        assert!(!parsed.is_empty(), "the body carries metrics");
+        for (name, value) in parsed {
+            assert!(!name.is_empty(), "a metric has a name");
+            assert!(value.is_finite(), "a metric value is finite");
+        }
+    }
+
+    /// A health route, because a scraper that gets a connection-refused has to
+    /// distinguish "down" from "not yet up".
+    #[tokio::test]
+    async fn healthz_reports_ok() {
+        let registry = populated_registry();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let port = 19_093;
+        let config = config_with(port);
+        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+
+        let mut attempts = 0;
+        let response = loop {
+            attempts += 1;
+            if attempts > 50 {
+                panic!("metrics endpoint never became reachable");
+            }
+            match TcpStream::connect(config.bind).await {
+                Ok(_) => break scrape(port, HEALTHZ_PATH).await,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let _ = shutdown_tx.send(());
+        server.await.expect("server task").expect("serving");
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.ends_with("ok\n"), "got: {response}");
+    }
+
+    /// AC3: a public bind is refused unless explicitly allowed.
+    #[tokio::test]
+    async fn a_public_bind_is_refused_unless_explicitly_allowed() {
+        let public = MetricsServerConfig {
+            bind: SocketAddr::from(([93, 184, 216, 34], 9090)),
+            allow_public_bind: false,
+        };
+        assert!(!public.is_loopback_or_private());
+        assert_eq!(
+            public.validate(),
+            Err(MetricsServerError::PublicBindRefused {
+                bind: public.bind.to_string()
+            })
+        );
+
+        // A private address is the VPN case: allowed.
+        let vpn = MetricsServerConfig {
+            bind: SocketAddr::from(([10, 0, 0, 5], 9090)),
+            allow_public_bind: false,
+        };
+        assert!(vpn.is_loopback_or_private());
+        assert_eq!(vpn.validate(), Ok(()));
+
+        // IPv6 unique-local too.
+        let vpn6 = MetricsServerConfig {
+            bind: SocketAddr::from((std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1), 9090)),
+            allow_public_bind: false,
+        };
+        assert!(vpn6.is_loopback_or_private(), "fc00::/7 is unique-local");
+        assert_eq!(vpn6.validate(), Ok(()));
+
+        // And the override works when it is set deliberately.
+        let explicit = MetricsServerConfig {
+            allow_public_bind: true,
+            ..public
+        };
+        assert_eq!(explicit.validate(), Ok(()));
+    }
+
+    /// A refused bind must not start a server.
+    #[tokio::test]
+    async fn validate_runs_before_any_socket_is_opened() {
+        let registry = populated_registry();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let config = MetricsServerConfig {
+            bind: SocketAddr::from(([93, 184, 216, 34], 9090)),
+            allow_public_bind: false,
+        };
+
+        let result = serve(config, registry, shutdown_rx).await;
+        assert_eq!(
+            result,
+            Err(MetricsServerError::PublicBindRefused {
+                bind: config.bind.to_string()
+            }),
+            "a refused bind must not open a socket"
+        );
+        let _ = shutdown_tx;
+    }
+
+    /// Only GET is honoured, so the endpoint cannot be used to write.
+    #[tokio::test]
+    async fn a_non_get_request_is_not_answered_as_a_scrape() {
+        let registry = populated_registry();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let port = 19_094;
+        let config = config_with(port);
+        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+
+        let mut attempts = 0;
+        let response = loop {
+            attempts += 1;
+            if attempts > 50 {
+                panic!("metrics endpoint never became reachable");
+            }
+            match TcpStream::connect(config.bind).await {
+                Ok(_) => {
+                    let mut stream = TcpStream::connect(config.bind).await.expect("connect");
+                    stream
+                        .write_all(b"POST /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+                        .await
+                        .expect("write");
+                    stream.flush().await.expect("flush");
+                    let mut out = String::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stream.read(&mut buffer).await.expect("read");
+                        if read == 0 {
+                            break;
+                        }
+                        out.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    }
+                    break out;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let _ = shutdown_tx.send(());
+        server.await.expect("server task").expect("serving");
+
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "a POST must not be answered as a scrape: {response}"
+        );
+    }
+
+    /// An unknown path is a 404, not a redirect to the real one.
+    #[tokio::test]
+    async fn an_unknown_path_is_not_found() {
+        let registry = populated_registry();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let port = 19_095;
+        let config = config_with(port);
+        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+
+        let mut attempts = 0;
+        let response = loop {
+            attempts += 1;
+            if attempts > 50 {
+                panic!("metrics endpoint never became reachable");
+            }
+            match TcpStream::connect(config.bind).await {
+                Ok(_) => break scrape(port, "/secrets").await,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            }
+        };
+        let _ = shutdown_tx.send(());
+        server.await.expect("server task").expect("serving");
+
+        assert!(response.starts_with("HTTP/1.1 404"));
+        assert!(
+            response.contains("/metrics"),
+            "the 404 names the real route"
+        );
+    }
+
+    /// A poisoned registry must error, not deadlock the accept loop.
+    ///
+    /// This is the property that matters for a slow reader: the lock is taken
+    /// and released inside `handle_connection`, so a client that stalls can
+    /// never leave a guard alive across a socket write.
+    #[tokio::test]
+    async fn a_poisoned_registry_reports_an_error_rather_than_hanging() {
+        let registry = Arc::new(RwLock::new(MetricRegistry::new()));
+        let for_poison = Arc::clone(&registry);
+        let handle = std::thread::spawn(move || {
+            let _guard = for_poison.write().expect("lock");
+            panic!("deliberate, to poison the lock");
+        });
+        let _ = handle.join();
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut client = TcpStream::connect(addr).await.expect("client connects");
+        let (server, peer) = listener.accept().await.expect("server accepts");
+
+        // A request must arrive first: `handle_connection` reads before it looks
+        // at the registry, and without this write the reader blocks forever.
+        client
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .expect("client writes a request");
+        client.flush().await.expect("flush");
+
+        let result = handle_connection(server, &registry, peer).await;
+        assert!(
+            matches!(
+                result,
+                Err(MetricsServerError::ServingFailed { ref reason }) if reason.contains("poisoned")
+            ),
+            "a poisoned lock must surface as an error, got {result:?}"
+        );
+    }
+}

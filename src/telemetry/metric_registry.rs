@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 /// Number of distinct metric streams.
-pub const METRIC_COUNT: usize = 22;
+pub const METRIC_COUNT: usize = 25;
 
 /// Optional `# HELP` text per metric, keyed by the same index as [`METRIC_NAMES`].
 ///
@@ -41,7 +41,8 @@ pub const METRIC_HELP: &[&str] = &[
     "Position open duration",
     "Parse + symbol resolution stage",
     "Cache lookup + feature assembly stage",
-    "Rules + risk gates stage",
+    "Rules gate stage",
+    "Risk gates stage",
     "Order request serialization stage",
     "Exit handling stage",
     "Realised slippage in basis points",
@@ -52,7 +53,9 @@ pub const METRIC_HELP: &[&str] = &[
     "Orders rejected by the venue or risk",
     "Duplicate events suppressed",
     "Partial fills",
-    "Rows written",
+    "Decisions recorded in this session",
+    "Orders submitted",
+    "Positions open",
 ];
 
 /// One metric per index. The order is part of the contract: the constants below
@@ -80,6 +83,9 @@ pub const METRIC_NAMES: &[&str] = &[
     "rejected_orders_total",
     "duplicate_events_total",
     "partial_fills_total",
+    "decisions_total",
+    "orders_total",
+    "open_positions",
 ];
 
 /// A metric stream. The field is private so only the constants below can be
@@ -149,10 +155,13 @@ metric_id!(QUEUE_DEPTH, 18);
 metric_id!(REJECTED_ORDERS_TOTAL, 19);
 metric_id!(DUPLICATE_EVENTS_TOTAL, 20);
 metric_id!(PARTIAL_FILLS_TOTAL, 21);
+metric_id!(DECISIONS_TOTAL, 22);
+metric_id!(ORDERS_TOTAL, 23);
+metric_id!(OPEN_POSITIONS, 24);
 
 /// Streams that are gauges — the current value — rather than histograms or
 /// running counters. The exporter emits a single value for these.
-pub const GAUGES: &[MetricId] = &[QUEUE_DEPTH];
+pub const GAUGES: &[MetricId] = &[QUEUE_DEPTH, OPEN_POSITIONS];
 
 /// Nearest-rank percentile over a bounded window of samples.
 ///
@@ -368,7 +377,49 @@ mod tests {
         assert_eq!(METRIC_NAMES.len(), METRIC_COUNT);
         assert_eq!(METRIC_HELP.len(), METRIC_COUNT);
         assert_eq!(METRIC_NAMES.first(), Some(&"news_event_age_ms"));
-        assert_eq!(METRIC_NAMES.last(), Some(&"partial_fills_total"));
+        assert_eq!(METRIC_NAMES.last(), Some(&"open_positions"));
+    }
+
+    /// The `HELP` text must sit beside the metric it describes.
+    ///
+    /// **This caught a live bug.** The help table was missing an entry —
+    /// "Rules gate stage" and "Risk gates stage" were one line where the name
+    /// table had two — so every help string from `stage_order_serialize_ms`
+    /// onward was shifted by one. A scrape showed `realized_pnl_net` described
+    /// as "Feed reconnects". Nothing failed: the two tables were the same
+    /// length, so the existing length assertion passed. Only an exact
+    /// name-to-help pairing would have caught it, which is what this is.
+    #[test]
+    fn every_metric_name_is_paired_with_its_own_help_text() {
+        // (name, the help it must carry). Pairs that drifted in the bug above.
+        let expected = [
+            (
+                "stage_order_serialize_ms",
+                "Order request serialization stage",
+            ),
+            ("stage_exit_ms", "Exit handling stage"),
+            ("slippage_bps", "Realised slippage in basis points"),
+            ("realized_pnl_net", "Net realised P&L"),
+            ("feed_reconnects_total", "Feed reconnects"),
+            ("stale_quotes_total", "Quotes rejected for staleness"),
+            ("queue_depth", "Queue depth (current)"),
+            (
+                "rejected_orders_total",
+                "Orders rejected by the venue or risk",
+            ),
+            ("duplicate_events_total", "Duplicate events suppressed"),
+            ("partial_fills_total", "Partial fills"),
+        ];
+        for (name, help) in expected {
+            let index = MetricId::for_name(name)
+                .unwrap_or_else(|| panic!("{name} must exist"))
+                .index();
+            assert_eq!(
+                METRIC_HELP.get(index).copied(),
+                Some(help),
+                "{name} is described as the wrong metric"
+            );
+        }
     }
 
     #[test]
@@ -430,6 +481,9 @@ mod tests {
             REJECTED_ORDERS_TOTAL,
             DUPLICATE_EVENTS_TOTAL,
             PARTIAL_FILLS_TOTAL,
+            DECISIONS_TOTAL,
+            ORDERS_TOTAL,
+            OPEN_POSITIONS,
         ];
         assert_eq!(ids.len(), METRIC_COUNT);
         let mut seen = std::collections::HashSet::new();
