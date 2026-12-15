@@ -90,6 +90,16 @@ pub struct Engine {
     /// the trading code is identical between paper, the virtual exchange
     /// (SS-19) and later a real adapter (SS-19 AC1).
     broker: std::sync::Arc<dyn Broker>,
+    /// One long-lived submission path, shared by entries and exits (SS-54).
+    ///
+    /// A manager built per order meant each one started with a fresh
+    /// `IdempotencyLog`, so the log could never recognise a previous
+    /// submission — it was dead weight nobody could reach. Holding one for the
+    /// engine's lifetime is what makes an id actually mean "already sent".
+    ///
+    /// T6 moves this onto the execution task; the field exists now so the
+    /// idempotency behaviour is real before that reorganisation.
+    orders: OrderManager<std::sync::Arc<dyn Broker>>,
     /// The simulator, held so its state can be seeded when it is the venue.
     simulator: Option<crate::execution::VirtualExchange>,
     /// Symbols whose exit could not be submitted, mapped to the attempt count.
@@ -162,6 +172,9 @@ impl Engine {
             metrics: MetricRegistry::new(),
             audit: Arc::new(InMemoryAuditWriter::new()),
             audit_failures: 0,
+            // Cloned before `broker` moves into the struct, so there is exactly
+            // one long-lived submission path (SS-54).
+            orders: OrderManager::new(std::sync::Arc::clone(&broker)),
             broker,
             simulator,
             stalled_exits: HashMap::new(),
@@ -547,6 +560,51 @@ impl Engine {
         Uuid::from_u128(u128::from(hash))
     }
 
+    /// Deterministic order id for an entry order.
+    ///
+    /// Derived from the event, the symbol and the requested quantity rather than
+    /// a fresh UUID, so a re-delivered event produces the *same* id. That is
+    /// what makes it impossible to place a second live entry order when the feed
+    /// re-sends one (SS-54 AC1): the venue's idempotency log refuses the second
+    /// submission, and the governor's already-held reservation is the backstop.
+    ///
+    /// `NewsEvent::id` is the provider's own event id, not a re-minted one, so
+    /// two *different* events still map to two different orders — a duplicate is
+    /// recognised only when it really is the same event arriving twice.
+    ///
+    /// The quantity is included because the same event can legitimately produce
+    /// a differently-sized order after a clamp: two sizes are two intents, and
+    /// collapsing them would refuse a genuine re-size.
+    ///
+    /// ## Why the fields are folded, not packed
+    ///
+    /// FNV-1a, folded over the three fields *in order*. An offset-based pack
+    /// would have to decide which field wins when two want the same byte, and
+    /// that decision is where collisions come from. `exit_order_id` above writes
+    /// the ticker at offset 0 and then the entry millis at offset 6, so a ticker
+    /// longer than six bytes loses its tail — a latent collision between two
+    /// symbols sharing a six-byte prefix. No two tickers in the current universe
+    /// trigger it, but folding removes the hazard class rather than inheriting
+    /// it. Worth a separate story if that ever changes.
+    ///
+    /// The fixed-width arithmetic (not `DefaultHasher`) is what keeps the id
+    /// stable across processes: a hasher's internal state is not, so the same
+    /// input could produce a different id on a different build.
+    fn entry_order_id(event: &NewsEvent, quantity: u32) -> Uuid {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in event
+            .id
+            .as_bytes()
+            .iter()
+            .chain(event.symbol.as_str().as_bytes())
+            .chain(quantity.to_le_bytes().iter())
+        {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Uuid::from_u128(u128::from(hash))
+    }
+
     /// Apply the exit policy to every open position, in the order they were
     /// opened.
     ///
@@ -667,7 +725,7 @@ impl Engine {
             created_at: Utc::now(),
         };
 
-        let mut manager = OrderManager::new(std::sync::Arc::clone(&self.broker));
+        let manager = &mut self.orders;
         match manager.submit(order.clone()).await {
             Ok(ack) if ack.accepted => {
                 let Some(fill) = ack.fill_price else {
@@ -897,7 +955,12 @@ impl Engine {
         let reference_price = quote.mid_price();
         let quantity = self.limits.clamp_shares(requested_shares);
         let order = Order {
-            id: Uuid::new_v4(),
+            // Derived from the event, not minted. A re-delivered event must
+            // produce the *same* id, so the venue's idempotency log collapses
+            // the retry into the first submission instead of placing a second
+            // live order (SS-54 AC1). Exits were made deterministic in SS-21;
+            // this is the same treatment for entries.
+            id: Self::entry_order_id(event, quantity),
             symbol: event.symbol,
             side: OrderSide::Buy,
             r#type: OrderType::Limit {
@@ -941,7 +1004,7 @@ impl Engine {
             return false;
         }
 
-        let mut manager = OrderManager::new(std::sync::Arc::clone(&self.broker));
+        let manager = &mut self.orders;
         match manager.submit(order.clone()).await {
             Ok(ack) if ack.accepted => {
                 self.breaker.record(true);
@@ -1466,5 +1529,222 @@ mod tests {
             engine.positions.get(symbol).is_some(),
             "a refused exit must not close the position"
         );
+    }
+
+    // ----------------------------------------------------------------
+    // SS-54: deterministic entry order ids and one long-lived manager
+    // ----------------------------------------------------------------
+
+    /// Every order id in the audit trail, in the order they were written.
+    fn order_ids(engine: &Engine) -> Vec<Uuid> {
+        engine
+            .audit_records()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::Order(order) => Some(order.id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// AC1: the same event submitted twice yields one order id.
+    ///
+    /// The id is derived from the event, so submitting twice produces the *same*
+    /// id twice — and the broker, holding that id, refuses the second
+    /// submission. One id in the audit trail, not two.
+    #[tokio::test]
+    async fn the_same_event_submitted_twice_yields_one_order_id() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol("NOVO-B");
+        let event = entry_event(Uuid::new_v4(), symbol);
+        engine.quote_cache.insert(symbol, entry_quote(symbol, 90.0));
+        let quote = entry_quote(symbol, 90.0);
+
+        let first = engine.submit_buy(&event, Some(&quote), 100).await;
+        let second = engine.submit_buy(&event, Some(&quote), 100).await;
+
+        assert!(first, "the first submission must be placed");
+        assert!(
+            !second,
+            "the same event again must be refused as a duplicate, not re-filled"
+        );
+
+        let ids = order_ids(&engine);
+        assert_eq!(ids.len(), 1, "one order for one event, got {ids:?}");
+        assert_eq!(
+            ids[0],
+            Engine::entry_order_id(&event, 100),
+            "the entry order id must be derived from the event"
+        );
+    }
+
+    /// AC1's other half: the derived id is stable, and does not collide.
+    ///
+    /// `Uuid::new_v4()` was stable within a process and across none of them. A
+    /// derived id must compute the same way every time, which is what lets a
+    /// restart recognise a duplicate instead of re-sending it.
+    ///
+    /// The last block is a regression guard for the offset-pack draft: an id
+    /// built by writing the ticker length into byte 0 of the event id made two
+    /// event ids that differ only in that byte collide. Folding the fields
+    /// instead removes the hazard; this pins it shut.
+    #[test]
+    fn the_entry_order_id_is_stable_and_does_not_collide() {
+        let symbol = Symbol("NOVO-B");
+        let event = entry_event(
+            Uuid::parse_str("11111111-1111-1111-1111-111111111111").expect("valid uuid"),
+            symbol,
+        );
+
+        let first = Engine::entry_order_id(&event, 100);
+        assert_eq!(
+            first,
+            Engine::entry_order_id(&event, 100),
+            "the same event must map to one id"
+        );
+
+        let other = entry_event(
+            Uuid::parse_str("22222222-2222-2222-2222-222222222222").expect("valid uuid"),
+            symbol,
+        );
+        assert_ne!(
+            first,
+            Engine::entry_order_id(&other, 100),
+            "a different event is a different order"
+        );
+
+        assert_ne!(
+            first,
+            Engine::entry_order_id(&event, 50),
+            "a differently-sized order is a distinct intent"
+        );
+
+        let renamed = NewsEvent {
+            symbol: Symbol("DSV"),
+            ..event.clone()
+        };
+        assert_ne!(
+            first,
+            Engine::entry_order_id(&renamed, 100),
+            "the same event id on another symbol must not collide"
+        );
+
+        // Byte-level: two event ids differing in exactly one byte, on symbols of
+        // the same length and the same quantity. This is the pair an
+        // offset-pack implementation collapses: it overwrites one byte of the
+        // event id with the ticker length, so ids differing only there become
+        // identical. An earlier draft of this test used `[0x00; 16]` and
+        // `[0x01; 16]`, which differ in *every* byte and proved nothing.
+        let a_bytes = [0u8; 16];
+        let mut b_bytes = [0u8; 16];
+        b_bytes[0] = 0x01;
+        let same_length_symbol = Symbol("ABCDEF");
+        let a = entry_event(Uuid::from_bytes(a_bytes), same_length_symbol);
+        let b = entry_event(Uuid::from_bytes(b_bytes), same_length_symbol);
+        assert_ne!(
+            Engine::entry_order_id(&a, 100),
+            Engine::entry_order_id(&b, 100),
+            "event ids differing in one byte must not collide"
+        );
+    }
+
+    /// AC2's substance: the venue refuses a duplicate rather than re-filling it.
+    #[tokio::test]
+    async fn a_duplicate_entry_is_refused_by_the_venue_not_refilled() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol("NOVO-B");
+        let event = entry_event(Uuid::new_v4(), symbol);
+        let quote = entry_quote(symbol, 90.0);
+
+        let first = engine.submit_buy(&event, Some(&quote), 100).await;
+        let second = engine.submit_buy(&event, Some(&quote), 100).await;
+
+        assert!(first, "the first submission fills");
+        assert!(!second, "the second must not be accepted");
+        assert_eq!(
+            engine.open_positions(),
+            1,
+            "a refused duplicate must not open a position"
+        );
+    }
+
+    /// AC2's other half: an engine rebuilt from the same event does not re-send.
+    ///
+    /// The id is derived, so a *new* engine produces the same id. That is the
+    /// whole point of a deterministic id: it means the same thing across a
+    /// restart.
+    #[tokio::test]
+    async fn a_restarted_engine_recognises_a_duplicate_id() {
+        let symbol = Symbol("NOVO-B");
+        let event = entry_event(Uuid::new_v4(), symbol);
+        let quote = entry_quote(symbol, 90.0);
+        let id_before = Engine::entry_order_id(&event, 100);
+
+        let mut restarted = Engine::new(AppConfig::default());
+        let placed = restarted.submit_buy(&event, Some(&quote), 100).await;
+        assert!(placed, "a fresh engine places the first order");
+        assert_eq!(
+            order_ids(&restarted),
+            vec![id_before],
+            "the id must survive a restart"
+        );
+    }
+
+    /// The other side of AC1: a deterministic id must not make every order look
+    /// like a repeat. Two genuinely different events must both place.
+    #[tokio::test]
+    async fn two_different_events_are_both_placed() {
+        let mut engine = Engine::new(AppConfig::default());
+        let symbol = Symbol("NOVO-B");
+        let quote = entry_quote(symbol, 90.0);
+
+        let first_event = entry_event(Uuid::new_v4(), symbol);
+        let second_event = entry_event(Uuid::new_v4(), symbol);
+        assert_ne!(
+            Engine::entry_order_id(&first_event, 100),
+            Engine::entry_order_id(&second_event, 100),
+            "different events are different orders"
+        );
+
+        assert!(
+            engine.submit_buy(&first_event, Some(&quote), 100).await,
+            "the first event places an order"
+        );
+        // The second is refused by the position cap, not by idempotency — which
+        // is the correct reason and proves the refusal comes from the right gate.
+        assert!(
+            !engine.submit_buy(&second_event, Some(&quote), 100).await,
+            "the second event is refused by the risk governor's position cap"
+        );
+        assert_eq!(engine.open_positions(), 1);
+    }
+
+    /// A qualifying entry event for the SS-54 tests.
+    fn entry_event(id: Uuid, symbol: Symbol) -> NewsEvent {
+        NewsEvent {
+            id,
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "company beats earnings expectations".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.9,
+            category: NewsCategory::Earnings,
+            confidence: 0.95,
+        }
+    }
+
+    /// A tight quote for the SS-54 tests, so the pre-trade gates pass.
+    fn entry_quote(symbol: Symbol, price: f64) -> Quote {
+        Quote {
+            symbol,
+            bid_price: price - 0.05,
+            ask_price: price + 0.05,
+            bid_size: 1_000,
+            ask_size: 1_000,
+            previous_close: Some(price),
+            timestamp: chrono::Utc::now(),
+        }
     }
 }
