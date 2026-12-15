@@ -50,6 +50,63 @@ const SCENARIOS: &[ScenarioCase] = &[
     },
 ];
 
+/// SS-58's guard: every fixture headline that is *meant to qualify* carries a
+/// token from the shipped keyword list.
+///
+/// This is the test that makes the dead-config finding impossible to repeat
+/// silently. `news_keywords` was unread by code AND mis-nested in the TOML, so
+/// it never deserialized - and nobody noticed, because the fixtures were built
+/// against an evaluator whose keyword gate was off. Turning the gate on with
+/// those fixtures in place would have changed which events qualify.
+///
+/// Only headlines that *qualify* are checked. The deliberate noise events
+/// (neutral sentiment, meant to be refused) are expected to carry no token, and
+/// are what the scenario's NO-BUY column is for.
+#[test]
+fn every_qualifying_fixture_headline_carries_a_shipped_keyword() {
+    let config = config();
+    let keywords: Vec<String> = config
+        .news_keywords
+        .iter()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    assert!(
+        !keywords.is_empty(),
+        "the shipped config must carry keywords, or the gate is off again"
+    );
+
+    for case in SCENARIOS {
+        let scenario = Scenario::from_fixture(std::path::Path::new(case.path))
+            .unwrap_or_else(|err| panic!("{} must load: {err}", case.path));
+
+        for event in scenario.events() {
+            // A noise event is refused on sentiment or category; it has no
+            // business carrying a token, and asserting one would make this test
+            // lie about what qualifies.
+            let is_noise = event.sentiment_score.abs() < config.strategy.min_abs_sentiment
+                || !config
+                    .strategy
+                    .allowed_categories()
+                    .contains(&event.category);
+            if is_noise {
+                continue;
+            }
+
+            let headline = event.headline.to_ascii_lowercase();
+            let hit = keywords
+                .iter()
+                .find(|keyword| headline.contains(keyword.as_str()));
+            assert!(
+                hit.is_some(),
+                "{}: the qualifying headline {:?} carries no shipped token, \
+                 so the keyword gate would refuse it",
+                case.path,
+                event.headline
+            );
+        }
+    }
+}
+
 /// The config the shipped binary runs with: the real files, not the built-in
 /// fallback. The fallback carries no `as_of`, so every row fails closed and the
 /// demo would show no orders at all.

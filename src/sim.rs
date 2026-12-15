@@ -220,7 +220,11 @@ pub fn default_scenario() -> Scenario {
             280.0,
         ),
         ScenarioEvent::qualifying(Symbol("DSV"), "DSV raises full-year guidance", 1_400.0),
-        ScenarioEvent::qualifying(Symbol("NESTE"), "Neste wins new refinery contract", 15.0),
+        ScenarioEvent::qualifying(
+            Symbol("NESTE"),
+            "Neste beats earnings on new refinery contract",
+            15.0,
+        ),
     ])
 }
 

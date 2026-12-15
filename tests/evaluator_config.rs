@@ -326,48 +326,65 @@ fn an_unusable_strategy_section_fails_validation() {
     );
 }
 
-/// The keyword gate is configurable and off by default.
+/// The keyword gate is ON by default and reads the shipped list (SS-58).
 ///
-/// Two things are pinned here. First, that the knob works: a non-empty
-/// `[strategy].keywords` turns the gate on. Second, and more importantly, that
-/// the default leaves it **off** — which is the behaviour `EventFilter::default()`
-/// already had, so this story's wiring does not silently change which events
-/// qualify.
+/// Spec §7 requires headline tokens to be present for an event to qualify.
+/// Before SS-58 the gate was off: `EventFilter::default()` carried an empty
+/// keyword list, and an empty list means "any headline qualifies". That is what
+/// this test now pins the opposite of.
 ///
-/// Turning the *other* keyword list on would be a real behaviour change and is
-/// deliberately not done here. See `Evaluator::from_config`'s doc comment: the
-/// shipped fixtures' headlines do not contain `news_keywords`' tokens, and that
-/// list is mis-placed in the TOML too, so it never even deserialized. Both are
-/// their own story.
+/// The keywords come from the top-level `news_keywords` when
+/// `[strategy].keywords` is empty, which is the historical home of the list and
+/// where the shipped tokens live. SS-52 left that list mis-nested in the TOML
+/// so it never even deserialized - dead config twice over - and SS-58 both
+/// moved it and wired it.
 #[test]
-fn the_keyword_gate_is_off_by_default_and_configurable() {
+fn the_shipped_keyword_gate_is_on_by_default() {
     let event = qualifying("NOVO-B");
     let tight = quote("NOVO-B", 90.0);
-
-    // Off by default: nothing about the headline is required.
     let shipped = Evaluator::from_config(&config_with(|_| {}));
+
+    // The headline carries "earnings", so it must still qualify.
+    assert!(
+        event.headline.to_lowercase().contains("earnings"),
+        "this test needs a headline with a token: {}",
+        event.headline
+    );
     assert!(
         shipped.evaluate(&event, Some(&tight), None).is_buy(),
-        "the default must not require a keyword"
-    );
-    let mut unrelated = event.clone();
-    unrelated.headline = "a completely unrelated announcement".into();
-    assert!(
-        shipped.evaluate(&unrelated, Some(&tight), None).is_buy(),
-        "with no keywords configured, any headline qualifies"
+        "a headline containing a shipped token must qualify"
     );
 
-    // Configurable: a keyword list turns the gate on.
-    let gated = Evaluator::from_config(&config_with(|config| {
-        config.strategy.keywords = vec!["earnings".into()];
-    }));
+    // A headline with no token must now be refused. This is the change.
+    let mut unrelated = event.clone();
+    unrelated.headline = "a completely unrelated announcement".into();
+    let decision = shipped.evaluate(&unrelated, Some(&tight), None);
     assert!(
-        gated.evaluate(&event, Some(&tight), None).is_buy(),
-        "a headline containing the keyword must qualify"
+        !decision.is_buy(),
+        "with the gate on, a headline with no token must be refused: {decision:?}"
     );
     assert!(
-        !gated.evaluate(&unrelated, Some(&tight), None).is_buy(),
-        "a headline without it must be refused once the gate is on"
+        decision.reason().starts_with("KEYWORD_MISSING"),
+        "the refusal must be the keyword gate, got: {}",
+        decision.reason()
+    );
+}
+
+/// `[strategy].keywords` wins over the top-level list when set, so a sweep can
+/// override the shipped tokens without editing them.
+#[test]
+fn a_configured_keyword_list_overrides_the_shipped_one() {
+    let event = qualifying("NOVO-B");
+    let tight = quote("NOVO-B", 90.0);
+    let overridden = Evaluator::from_config(&config_with(|config| {
+        config.strategy.keywords = vec!["refining".into()];
+    }));
+
+    // The event headline says "expectations", not "refining", so it is refused
+    // even though it carries the shipped "earnings" token.
+    assert!(
+        !overridden.evaluate(&event, Some(&tight), None).is_buy(),
+        "the configured list must replace the shipped one"
     );
 }
 
