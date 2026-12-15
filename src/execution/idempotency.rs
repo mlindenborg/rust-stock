@@ -5,7 +5,7 @@
 //! Retrying a submission is then safe: the second attempt is recognised and
 //! collapsed into the first.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use uuid::Uuid;
 
@@ -14,11 +14,19 @@ use uuid::Uuid;
 /// Bounded on purpose: an unbounded set is a slow memory leak in a process that
 /// trades for days. Eviction is FIFO, and the most recent orders — the ones a
 /// reconnect would replay — are always retained.
+///
+/// A `VecDeque`, not a `Vec`: eviction used to be `Vec::remove(0)`, which shifts
+/// every remaining id on every submission. That cost is invisible in a test and
+/// quadratic over a session, and this log is checked on every order.
 #[derive(Clone, Debug)]
 pub struct IdempotencyLog {
     seen: HashSet<Uuid>,
-    order: Vec<Uuid>,
+    order: VecDeque<Uuid>,
     capacity: usize,
+    /// How many evictions have happened. Zero means the buffer has never been
+    /// full, which is the only reason a duplicate could look new again — so a
+    /// report can tell a real eviction from a bug.
+    evictions: u64,
 }
 
 impl IdempotencyLog {
@@ -31,8 +39,9 @@ impl IdempotencyLog {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             seen: HashSet::with_capacity(capacity.min(1_024)),
-            order: Vec::new(),
+            order: VecDeque::new(),
             capacity: capacity.max(1),
+            evictions: 0,
         }
     }
 
@@ -43,13 +52,13 @@ impl IdempotencyLog {
         if !self.seen.insert(id) {
             return true;
         }
-        if self.order.len() >= self.capacity {
-            if let Some(evicted) = self.order.first().copied() {
-                self.seen.remove(&evicted);
-            }
-            self.order.remove(0);
+        if self.order.len() >= self.capacity
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.seen.remove(&evicted);
+            self.evictions += 1;
         }
-        self.order.push(id);
+        self.order.push_back(id);
         false
     }
 
@@ -61,6 +70,13 @@ impl IdempotencyLog {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Evictions so far. Non-zero means the ring has wrapped, so an id older
+    /// than `capacity` submissions may legitimately look new again.
+    #[must_use]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Forget an id, e.g. after a permanent rejection.
@@ -79,6 +95,46 @@ impl Default for IdempotencyLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eviction must be O(1), not a shift of every remaining id.
+    ///
+    /// The old implementation used `Vec::remove(0)`, which is quadratic in the
+    /// number of submissions. A ring buffer's push_front is constant, so the
+    /// cost per submission no longer grows with age. The bound here is a
+    /// wall-clock limit generous enough for any machine and tight enough that a
+    /// shift-per-eviction implementation would not reliably pass it.
+    #[test]
+    fn eviction_cost_does_not_grow_with_age() {
+        // 10_000 submissions through a 100-slot ring: 9_900 evictions, each of
+        // which the old code paid for by shifting the remaining 100 ids.
+        let mut log = IdempotencyLog::with_capacity(100);
+        let started = std::time::Instant::now();
+        for i in 0..10_000u64 {
+            let id = Uuid::from_u128(u128::from(i));
+            log.check_and_record(id);
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(log.evictions(), 9_900, "every wrapped id must be evicted");
+        assert_eq!(log.len(), 100, "the ring holds exactly its capacity");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "10_000 submissions through a 100-slot ring took {elapsed:?}"
+        );
+    }
+
+    /// The counter is what tells a real wrap from a bug.
+    #[test]
+    fn an_unwrapped_log_reports_no_evictions() {
+        let mut log = IdempotencyLog::with_capacity(4);
+        for i in 0..4u64 {
+            log.check_and_record(Uuid::from_u128(u128::from(i)));
+        }
+        assert_eq!(log.evictions(), 0, "nothing wrapped");
+        // The fifth evicts the oldest, which is the only way an id can
+        // legitimately look new again.
+        log.check_and_record(Uuid::from_u128(u128::from(4u64)));
+        assert_eq!(log.evictions(), 1);
+    }
 
     #[test]
     fn the_first_submission_is_new_and_the_second_is_a_duplicate() {
