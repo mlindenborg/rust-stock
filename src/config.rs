@@ -121,8 +121,19 @@ pub struct RiskConfig {
     pub max_positions: u32,
     #[serde(default = "default_max_capital_per_trade")]
     pub max_capital_per_trade: f64,
-    #[serde(default = "default_max_price_bump_pct")]
-    pub max_price_bump_pct: f64,
+    /// How far **above the ask** a buy limit may be placed, as a percentage.
+    ///
+    /// This is an order-*pricing* tolerance, read by
+    /// [`crate::risk::RiskLimits::limit_price_for`] to compute the limit price.
+    /// It used to be called `max_price_bump_pct`, which is the same name the
+    /// evaluator's chase gate uses for something unrelated, so the two were
+    /// impossible to tell apart in config (SS-52). It is renamed here to say
+    /// what it does.
+    ///
+    /// Neither name appears in the governing documents — both are code-internal
+    /// — so this rename is disambiguation, not a correction of a spec term.
+    #[serde(default = "default_max_limit_slippage_pct")]
+    pub max_limit_slippage_pct: f64,
     #[serde(default = "default_max_shares")]
     pub max_shares: u32,
     #[serde(default = "default_max_orders_per_minute")]
@@ -135,11 +146,140 @@ impl Default for RiskConfig {
             max_holding_secs: 300,
             max_positions: 1,
             max_capital_per_trade: 10_000.0,
-            max_price_bump_pct: 0.5,
+            max_limit_slippage_pct: 0.5,
             max_shares: 100,
             max_orders_per_minute: 10,
         }
     }
+}
+
+/// The strategy's own thresholds, from `config/strategy.toml`'s `[strategy]`
+/// section (SS-52).
+///
+/// These are *qualification and sizing* knobs, distinct from `[risk]`'s hard
+/// caps: the strategy decides how strong a signal must be, risk decides how big
+/// an order may be. Keeping them apart is what makes a calibration sweep (spec
+/// §13 Phase 2) possible without recompiling.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrategyConfig {
+    /// Minimum absolute sentiment score for an event to qualify.
+    #[serde(default = "default_min_abs_sentiment")]
+    pub min_abs_sentiment: f64,
+    /// Minimum provider confidence for an event to qualify.
+    #[serde(default = "default_min_confidence")]
+    pub min_confidence: f64,
+    /// How far a symbol may already have moved above its previous close before
+    /// the evaluator refuses to chase it, as a percentage.
+    ///
+    /// Read against [`crate::model::Quote::ask_move_pct`], so this is the
+    /// "don't buy something that already ran" gate. It is **not** the limit-price
+    /// tolerance in `[risk]`; see `RiskConfig::max_limit_slippage_pct` for that.
+    #[serde(default = "default_max_price_bump_pct")]
+    pub max_price_bump_pct: f64,
+    /// Shares the evaluator asks for on a qualifying event. The `[risk]` cap
+    /// below is what actually clamps it, so this is a *request*, not a limit.
+    #[serde(default = "default_max_shares")]
+    pub max_shares: u32,
+    /// Categories an event may be in to qualify.
+    #[serde(default = "default_allowed_categories")]
+    pub allowed_categories: Vec<String>,
+    /// Headline tokens that must appear for an event to qualify. Empty means
+    /// "any headline qualifies", which is what the replay feed relies on.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+fn default_min_abs_sentiment() -> f64 {
+    0.5
+}
+
+fn default_min_confidence() -> f64 {
+    0.7
+}
+
+fn default_max_price_bump_pct() -> f64 {
+    3.0
+}
+
+fn default_allowed_categories() -> Vec<String> {
+    vec![
+        "earnings".into(),
+        "guidance".into(),
+        "merger_acquisition".into(),
+        "regulatory".into(),
+    ]
+}
+
+impl Default for StrategyConfig {
+    fn default() -> Self {
+        Self {
+            min_abs_sentiment: default_min_abs_sentiment(),
+            min_confidence: default_min_confidence(),
+            max_price_bump_pct: default_max_price_bump_pct(),
+            max_shares: default_max_shares(),
+            allowed_categories: default_allowed_categories(),
+            keywords: Vec::new(),
+        }
+    }
+}
+
+impl StrategyConfig {
+    /// The allowlisted categories as the model type, dropping any name that
+    /// does not parse.
+    ///
+    /// A bad category name is dropped rather than fatal: refusing to start over
+    /// one typo would let an unparseable row disable the whole strategy. The
+    /// operator sees it as an event class nothing can be in, which fails closed
+    /// per class rather than globally.
+    #[must_use]
+    pub fn allowed_categories(&self) -> Vec<crate::model::NewsCategory> {
+        self.allowed_categories
+            .iter()
+            .filter_map(|name| parse_news_category(name))
+            .collect()
+    }
+
+    /// Validate the section at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of the first field that cannot be used.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.min_abs_sentiment.is_finite() || self.min_abs_sentiment < 0.0 {
+            return Err("strategy.min_abs_sentiment must be >= 0".to_string());
+        }
+        if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
+            return Err("strategy.min_confidence must be within 0..=1".to_string());
+        }
+        if !self.max_price_bump_pct.is_finite() || self.max_price_bump_pct <= 0.0 {
+            return Err("strategy.max_price_bump_pct must be positive".to_string());
+        }
+        if self.max_shares == 0 {
+            return Err("strategy.max_shares must be positive".to_string());
+        }
+        if self.allowed_categories.is_empty() {
+            return Err(
+                "strategy.allowed_categories must not be empty: nothing could qualify".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Parse a category name as it appears in `config/strategy.toml`.
+fn parse_news_category(raw: &str) -> Option<crate::model::NewsCategory> {
+    use crate::model::NewsCategory;
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
+        "earnings" => NewsCategory::Earnings,
+        "guidance" => NewsCategory::Guidance,
+        "merger_acquisition" | "merger" | "acquisition" => NewsCategory::MergerAcquisition,
+        "product_launch" | "product" => NewsCategory::ProductLaunch,
+        "regulatory" => NewsCategory::Regulatory,
+        "macro" => NewsCategory::Macro,
+        "analyst_rating" | "analyst" => NewsCategory::AnalystRating,
+        "other" => NewsCategory::Other,
+        _ => return None,
+    })
 }
 
 /// Market-quality gates, from `config/strategy.toml`'s `[pre_trade]`.
@@ -563,6 +703,9 @@ pub struct AppConfig {
     pub replay_seed: u64,
     pub feeds: FeedConfig,
     pub risk: RiskConfig,
+    /// Strategy thresholds, from `config/strategy.toml`'s `[strategy]` (SS-52).
+    #[serde(default)]
+    pub strategy: StrategyConfig,
     #[serde(default)]
     pub pre_trade: PreTradeConfig,
     /// Scoring backend and per-event deadline (SS-25).
@@ -631,6 +774,7 @@ impl Default for AppConfig {
                 },
             },
             risk: RiskConfig::default(),
+            strategy: StrategyConfig::default(),
             pre_trade: PreTradeConfig::default(),
             scorer: ScorerConfig::default(),
             risk_governor: GovernorConfig::default(),
@@ -915,6 +1059,12 @@ impl AppConfig {
             return Err(ConfigValidationError::InvalidGovernorConfig { reason });
         }
 
+        // 9. The strategy thresholds must be usable. An empty category allowlist
+        // would refuse every event, which looks like a broken feed.
+        if let Err(reason) = self.strategy.validate() {
+            return Err(ConfigValidationError::InvalidStrategyConfig { reason });
+        }
+
         Ok(())
     }
 
@@ -1072,6 +1222,10 @@ pub enum ConfigValidationError {
     /// The `[risk_governor]` section is invalid (SS-22).
     #[error("invalid risk governor configuration: {reason}")]
     InvalidGovernorConfig { reason: String },
+
+    /// The `[strategy]` section is invalid (SS-52).
+    #[error("invalid strategy configuration: {reason}")]
+    InvalidStrategyConfig { reason: String },
 }
 
 fn default_news_polling_interval_ms() -> u64 {
@@ -1094,7 +1248,7 @@ fn default_max_capital_per_trade() -> f64 {
     10_000.0
 }
 
-fn default_max_price_bump_pct() -> f64 {
+fn default_max_limit_slippage_pct() -> f64 {
     0.5
 }
 

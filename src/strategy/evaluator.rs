@@ -68,6 +68,60 @@ impl Evaluator {
         self
     }
 
+    /// The thresholds this evaluator scores with.
+    ///
+    /// Exists so a test can assert the values actually reached the gates rather
+    /// than trusting that `from_config` did the right thing (SS-52).
+    #[must_use]
+    pub const fn thresholds(&self) -> EvaluatorThresholds {
+        self.thresholds
+    }
+
+    /// Build the evaluator from `AppConfig`, so `config/strategy.toml`'s
+    /// `[strategy]` section actually reaches the gates (SS-52).
+    ///
+    /// Before this, `Evaluator::new()` hardcoded [`EvaluatorThresholds::default`]
+    /// and [`EventFilter::default`] and nothing ever called `with_thresholds`
+    /// with a configured value — the two call sites that do exist both pass
+    /// `default()`, so `strategy.toml` had no effect at all and a calibration
+    /// sweep meant a rebuild.
+    ///
+    /// ## The keyword gate is deliberately left off
+    ///
+    /// `[strategy].keywords` is empty by default, and an empty list means "any
+    /// headline qualifies" — which is the behaviour `EventFilter::default()`
+    /// already had. Wiring the *other* keyword list would be a behaviour change
+    /// this story did not scope: the shipped fixtures' headlines
+    /// (`data/fixtures/strategy_replay.jsonl`) do not contain the tokens in
+    /// `news_keywords`, so turning that gate on changes which events qualify and
+    /// invalidates the documented demo output. `news_keywords` is also
+    /// mis-placed in the TOML (nested under `[latency_targets]`), so it never
+    /// even deserialized. Both need their own story rather than a silent change
+    /// here. The knob exists and works; setting it turns the gate on.
+    ///
+    /// The values are read once at construction, so a config change needs a new
+    /// evaluator. That is deliberate: mid-session threshold changes would make
+    /// the decisions of one session incomparable to another, and the
+    /// `config_version` on every decision is what makes replay possible.
+    #[must_use]
+    pub fn from_config(config: &crate::config::AppConfig) -> Self {
+        let strategy = &config.strategy;
+
+        Self::new()
+            .with_config_version(config.config_version.clone())
+            .with_filter(EventFilter::new(
+                strategy.min_confidence,
+                strategy.min_abs_sentiment,
+                strategy.allowed_categories(),
+                strategy.keywords.clone(),
+            ))
+            .with_thresholds(EvaluatorThresholds {
+                min_abs_sentiment: strategy.min_abs_sentiment,
+                max_price_bump_pct: strategy.max_price_bump_pct,
+                max_shares: strategy.max_shares,
+            })
+    }
+
     /// Evaluate one news event against current market state.
     ///
     /// Gates, in order:

@@ -13,7 +13,12 @@ pub struct RiskLimits {
     pub max_holding_secs: u64,
     pub max_positions: u32,
     pub max_capital_per_trade: f64,
-    pub max_price_bump_pct: f64,
+    /// How far **above the ask** a buy limit may be placed, as a percentage.
+    ///
+    /// Renamed from `max_price_bump_pct` in SS-52: that is the name the
+    /// evaluator's chase gate uses for something unrelated, and the two were
+    /// impossible to tell apart in config.
+    pub max_limit_slippage_pct: f64,
     pub max_shares: u32,
     pub max_orders_per_minute: u32,
 }
@@ -25,7 +30,7 @@ impl RiskLimits {
             max_holding_secs: config.max_holding_secs,
             max_positions: config.max_positions,
             max_capital_per_trade: config.max_capital_per_trade,
-            max_price_bump_pct: config.max_price_bump_pct,
+            max_limit_slippage_pct: config.max_limit_slippage_pct,
             max_shares: config.max_shares,
             max_orders_per_minute: config.max_orders_per_minute,
         }
@@ -39,7 +44,7 @@ impl RiskLimits {
     /// invisible until it isn't.
     #[must_use]
     pub fn limit_price_for(&self, side: OrderSide, ask: f64) -> f64 {
-        let bump = self.max_price_bump_pct / 100.0;
+        let bump = self.max_limit_slippage_pct / 100.0;
         let raw = match side {
             OrderSide::Buy => ask * (1.0 + bump),
             OrderSide::Sell => ask * (1.0 - bump),
@@ -126,7 +131,7 @@ mod tests {
             max_holding_secs: 300,
             max_positions: 1,
             max_capital_per_trade: 10_000.0,
-            max_price_bump_pct: 0.5,
+            max_limit_slippage_pct: 0.5,
             max_shares: 100,
             max_orders_per_minute: 10,
         }

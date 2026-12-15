@@ -8,6 +8,30 @@
 trading_mode = "paper"             # paper | live — "live" requires arming (spec §10)
 enable_virtual_exchange = false   # deterministic simulator for replay / stress tests
 
+# Headline tokens that must appear for an event to qualify (spec §7).
+#
+# NOT READ BY ANYTHING YET. Moved to top level in SS-52 because it used to sit
+# below [latency_targets], where TOML made it that section's key rather than
+# AppConfig's - so it never deserialized and was dead config twice over, unread
+# by code AND in the wrong place in the file. Now it at least parses.
+#
+# Turning the gate ON is a behaviour change that needs its own story: the
+# shipped fixtures' headlines do not contain these tokens, so enabling it changes
+# which events qualify and invalidates the documented demo output. Until then,
+# use [strategy].keywords to configure a keyword gate.
+news_keywords = [
+    "earnings",
+    "guidance",
+    "downgrade",
+    "upgrade",
+    "lawsuit",
+    "investigation",
+    "merger",
+    "acquire",
+    "FDA",
+    "recall",
+]
+
 # Virtual exchange simulator settings (SS-19, addendum §4).
 # Only read when enable_virtual_exchange = true. Everything here is a stress-test
 # knob: the point is to prove robustness (adverse fills, halts, latency), never
@@ -44,18 +68,24 @@ symbols = ["NOVO-B", "DSV", "NESTE"]
 p95_ms = 1000                     # spec target: p95 <= 1s
 p99_ms = 3000
 
-# Headline tokens that must appear for an event to qualify (spec §7).
-news_keywords = [
+# Strategy thresholds (SS-52). These are qualification and sizing knobs, not
+# risk caps: the strategy decides how strong a signal must be, [risk] decides how
+# big an order may be. Keeping them apart is what makes a calibration sweep
+# (spec §13 Phase 2) possible without a rebuild.
+#
+# Before SS-52 these values were hardcoded in EvaluatorThresholds and
+# EventFilter defaults and nothing read them from config, so editing this file
+# changed nothing.
+[strategy]
+min_abs_sentiment = 0.5          # |sentiment| below this is SENTIMENT_TOO_WEAK
+min_confidence = 0.7             # provider confidence below this is LOW_CONFIDENCE
+max_price_bump_pct = 3.0         # refuse to chase a symbol up more than this %
+max_shares = 100                 # requested size; [risk].max_shares is the cap
+allowed_categories = [
     "earnings",
     "guidance",
-    "downgrade",
-    "upgrade",
-    "lawsuit",
-    "investigation",
-    "merger",
-    "acquire",
-    "FDA",
-    "recall",
+    "merger_acquisition",
+    "regulatory",
 ]
 
 # Pre-trade safety gates (spec §10).
