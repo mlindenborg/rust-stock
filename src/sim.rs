@@ -310,6 +310,21 @@ pub struct SessionReport {
     pub base_currency: String,
     /// Latency percentiles, if any samples were taken.
     pub latency: Option<LatencyLine>,
+    /// Signals the risk governor refused, with the reason (SS-22).
+    ///
+    /// The competing-signal half of addendum 3.5: a burst in which one signal
+    /// is taken and nineteen are refused is only useful if the operator can see
+    /// which was taken and why the rest were not.
+    pub competing_signals: Vec<DeniedSignalLine>,
+}
+
+/// One competing signal the risk governor refused.
+#[derive(Clone, Debug)]
+pub struct DeniedSignalLine {
+    /// The stable denial code, e.g. `MAX_POSITIONS`.
+    pub code: &'static str,
+    /// The human-readable reason.
+    pub detail: String,
 }
 
 impl SessionReport {
@@ -505,6 +520,13 @@ pub async fn run_scenario(
         samples,
     });
 
+    // Competing signals (SS-22): a signal the governor refused is reported with
+    // its denial code and detail, so an operator reading a burst sees *why* a
+    // signal was skipped rather than only that one was taken. Without this, a
+    // refused signal vanished and the report looked like fewer events had
+    // arrived.
+    let competing = engine.governor_denials();
+
     let report = SessionReport {
         venue,
         decisions: decision_lines,
@@ -515,6 +537,10 @@ pub async fn run_scenario(
         unrealised_pnl_base,
         base_currency,
         latency,
+        competing_signals: competing
+            .into_iter()
+            .map(|(_, code, detail)| DeniedSignalLine { code, detail })
+            .collect(),
     };
 
     (report, result)
@@ -634,6 +660,21 @@ pub fn render(report: &SessionReport) -> String {
         );
     } else {
         let _ = writeln!(out, "  no samples");
+    }
+
+    let _ = writeln!(
+        out,
+        "\n--- competing signals refused by the risk governor ({}) ---",
+        report.competing_signals.len()
+    );
+    if report.competing_signals.is_empty() {
+        let _ = writeln!(
+            out,
+            "  none: every qualifying signal was taken, or none qualified"
+        );
+    }
+    for denied in &report.competing_signals {
+        let _ = writeln!(out, "  {}: {}", denied.code, denied.detail);
     }
 
     let _ = writeln!(out, "\n--- auditability ---");

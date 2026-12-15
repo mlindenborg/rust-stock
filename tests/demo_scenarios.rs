@@ -21,18 +21,26 @@ struct ScenarioCase {
     open_positions: usize,
 }
 
+/// What each shipped scenario produces.
+///
+/// `orders` is one per scenario, not two, and that is the SS-22 fix showing:
+/// `config/risk.toml` allows a single concurrent position, so the *second*
+/// qualifying signal in the same burst is refused by the risk governor with
+/// `MAX_POSITIONS` rather than silently opening a position and replacing the
+/// first. Before SS-22 that replacement happened with only a warning, so the
+/// first position was dropped without ever being sold.
 const SCENARIOS: &[ScenarioCase] = &[
     ScenarioCase {
         path: "data/fixtures/demo_up_five.jsonl",
         decisions: 3,
-        orders: 2,
-        open_positions: 2,
+        orders: 1,
+        open_positions: 1,
     },
     ScenarioCase {
         path: "data/fixtures/demo_down_five.jsonl",
         decisions: 3,
-        orders: 2,
-        open_positions: 2,
+        orders: 1,
+        open_positions: 1,
     },
     ScenarioCase {
         path: "data/fixtures/demo_halt.jsonl",

@@ -16,6 +16,22 @@ max_price_bump_pct = 0.5          # allowed slippage above ask (spec §7)
 max_shares = 100                  # hard share cap per order
 max_orders_per_minute = 10        # rate limit across all submissions
 
+# Risk governor: the limits that compete for capital when several signals arrive
+# at once (SS-22). `max_positions` is NOT repeated here - it already lives in
+# [risk] above, and the governor reads it from there so there is exactly one cap
+# on the same quantity.
+#
+# These numbers are NOT spec values. Addendum 3.4 asks for a governor owning
+# buying power, exposure, positions/day and daily loss but records no numbers
+# for them, so the defaults are chosen to make the multi-symbol stress scenario
+# assertable rather than to represent a real risk appetite. Adjust before any
+# non-simulated use.
+[risk_governor]
+buying_power = 10000.0            # total uncommitted capital, in the base currency
+max_gross_exposure = 20000.0      # gross notional that may be open at once
+max_positions_per_day = 2         # positions that may be *opened* in one day
+daily_loss_limit = 500.0          # realised P&L after which entries stop
+
 # Cooldown enforced after repeated order failures, to stop a runaway loop.
 [circuit_breaker]
 failure_threshold = 3
