@@ -137,7 +137,7 @@ impl Engine {
         // one owner of it.
         let (broker, simulator) = Self::select_broker(&config);
 
-        let evaluator = Evaluator::new();
+        let evaluator = Evaluator::from_config(&config);
         let limits = RiskLimits::from_config(&config.risk);
         let governor = RiskGovernor::new(config.risk_governor.clone());
         let pre_trade = PreTradePolicy::from_config(&config.pre_trade);

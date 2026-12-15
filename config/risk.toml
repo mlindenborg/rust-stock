@@ -12,7 +12,7 @@
 max_holding_secs = 300            # spec: 5-minute max holding target
 max_positions = 1                 # POC allows a single concurrent position
 max_capital_per_trade = 10000.0   # paper-simulation notional cap
-max_price_bump_pct = 0.5          # allowed slippage above ask (spec §7)
+max_limit_slippage_pct = 0.5      # how far ABOVE THE ASK a buy limit may sit (%)
 max_shares = 100                  # hard share cap per order
 max_orders_per_minute = 10        # rate limit across all submissions
 
