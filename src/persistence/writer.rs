@@ -60,13 +60,18 @@ pub enum AuditRecord {
 
 impl AuditRecord {
     /// The destination table (see [`crate::persistence::schema::TABLES`]).
+    ///
+    /// `Exit` maps to `position_closes`, not `fills`. `fills` is one row per
+    /// individual fill; an exit is a summary of a whole position closing, and the
+    /// two have different columns. SS-57 added the table and this mapping,
+    /// because the old pairing silently discarded realised P&L.
     #[must_use]
     pub const fn table(&self) -> &'static str {
         match self {
             Self::Event(_) => "events",
             Self::Decision { .. } => "decisions",
             Self::Order(_) => "orders",
-            Self::Exit { .. } => "fills",
+            Self::Exit { .. } => "position_closes",
             Self::Latency(_) => "latency_samples",
         }
     }
