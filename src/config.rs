@@ -194,6 +194,87 @@ impl fmt::Display for ScorerBackend {
     }
 }
 
+/// The `[risk_governor]` config section: the limits that compete for capital
+/// when several signals arrive at once (SS-22).
+///
+/// These are **new in SS-22 and are not spec values**. Addendum §3.4 asks for a
+/// risk governor owning buying power, exposure, positions/day and daily loss,
+/// but records no numbers for them, so the defaults here are chosen to make the
+/// multi-symbol stress scenario assertable rather than to represent a real risk
+/// appetite. `max_positions` is deliberately *not* here: it already lives in
+/// `[risk]`, and the governor reads it from there so there is exactly one cap on
+/// the same quantity. Adjust every value before any non-simulated use.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GovernorConfig {
+    /// Total uncommitted capital available, in the base currency.
+    #[serde(default = "default_buying_power")]
+    pub buying_power: f64,
+    /// Gross notional that may be open at once, in the base currency.
+    #[serde(default = "default_max_gross_exposure")]
+    pub max_gross_exposure: f64,
+    /// Positions that may be *opened* in one day, however many are closed.
+    #[serde(default = "default_max_positions_per_day")]
+    pub max_positions_per_day: u32,
+    /// Realised P&L after which no further entries are allowed, in the base
+    /// currency. Unrealised moves never count against it.
+    #[serde(default = "default_daily_loss_limit")]
+    pub daily_loss_limit: f64,
+}
+
+fn default_buying_power() -> f64 {
+    10_000.0
+}
+
+fn default_max_gross_exposure() -> f64 {
+    20_000.0
+}
+
+fn default_max_positions_per_day() -> u32 {
+    2
+}
+
+fn default_daily_loss_limit() -> f64 {
+    500.0
+}
+
+impl Default for GovernorConfig {
+    fn default() -> Self {
+        Self {
+            buying_power: default_buying_power(),
+            max_gross_exposure: default_max_gross_exposure(),
+            max_positions_per_day: default_max_positions_per_day(),
+            daily_loss_limit: default_daily_loss_limit(),
+        }
+    }
+}
+
+impl GovernorConfig {
+    /// Validate the section at startup.
+    ///
+    /// A zero or negative cap is refused rather than clamped, because a
+    /// `buying_power` of 0 is a config typo and silently refusing every order
+    /// looks exactly like a broken backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of the first field that cannot be used.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.buying_power <= 0.0 {
+            return Err("risk_governor.buying_power must be positive".to_string());
+        }
+        if self.max_gross_exposure <= 0.0 {
+            return Err("risk_governor.max_gross_exposure must be positive".to_string());
+        }
+        if self.max_positions_per_day == 0 {
+            return Err("risk_governor.max_positions_per_day must be positive".to_string());
+        }
+        if self.daily_loss_limit <= 0.0 {
+            return Err("risk_governor.daily_loss_limit must be positive".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// The `[scorer]` config section (SS-25).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScorerConfig {
@@ -487,6 +568,10 @@ pub struct AppConfig {
     /// Scoring backend and per-event deadline (SS-25).
     #[serde(default)]
     pub scorer: ScorerConfig,
+    /// Risk-governor limits (SS-22). See [`GovernorConfig`] for why these
+    /// numbers are scenario choices, not spec values.
+    #[serde(default)]
+    pub risk_governor: GovernorConfig,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
     #[serde(default)]
@@ -548,6 +633,7 @@ impl Default for AppConfig {
             risk: RiskConfig::default(),
             pre_trade: PreTradeConfig::default(),
             scorer: ScorerConfig::default(),
+            risk_governor: GovernorConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
             latency_targets: LatencyTargets::default(),
             news_keywords: vec![],
@@ -823,6 +909,12 @@ impl AppConfig {
             return Err(ConfigValidationError::InvalidScorerConfig { reason });
         }
 
+        // 8. The risk governor must have room to trade. A zero buying power is
+        // a config typo, and refusing every order looks like a broken venue.
+        if let Err(reason) = self.risk_governor.validate() {
+            return Err(ConfigValidationError::InvalidGovernorConfig { reason });
+        }
+
         Ok(())
     }
 
@@ -976,6 +1068,10 @@ pub enum ConfigValidationError {
     /// The `[scorer]` section is invalid (SS-25).
     #[error("invalid scorer configuration: {reason}")]
     InvalidScorerConfig { reason: String },
+
+    /// The `[risk_governor]` section is invalid (SS-22).
+    #[error("invalid risk governor configuration: {reason}")]
+    InvalidGovernorConfig { reason: String },
 }
 
 fn default_news_polling_interval_ms() -> u64 {

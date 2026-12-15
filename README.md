@@ -186,9 +186,17 @@ regression would trip:
 
 | Scenario | Decisions | Orders | Positions open |
 |---|---|---|---|
-| `demo_up_five.jsonl` | 2 BUY, 1 NO-BUY (`SENTIMENT_TOO_WEAK`) | 2 | 2 |
-| `demo_down_five.jsonl` | 2 BUY, 1 NO-BUY (`SENTIMENT_TOO_WEAK`) | 2 | 2 |
+| `demo_up_five.jsonl` | 2 BUY, 1 NO-BUY (`SENTIMENT_TOO_WEAK`) | 1 | 1 |
+| `demo_down_five.jsonl` | 2 BUY, 1 NO-BUY (`SENTIMENT_TOO_WEAK`) | 1 | 1 |
 | `demo_halt.jsonl` | 1 BUY | 1 | 1 |
+
+`demo_up_five` and `demo_down_five` each show **one** order, not two, because
+SS-22 added the risk governor: `config/risk.toml` allows a single concurrent
+position, so the second qualifying signal is refused with `MAX_POSITIONS`. Before
+SS-22 that signal opened a position and silently *replaced* the first one, which
+dropped it without ever being sold — the exact multi-symbol breach SS-22 exists
+to prove cannot happen. The refusal is logged with its reason rather than
+swallowed.
 
 The latency line is **not** expected to be reproducible — it measures this
 machine, and a fresh long always starts negative because the venue already
@@ -199,6 +207,11 @@ position counts as the assertion, and the latency numbers as indicative.
 separator is `__`, and the trailing space in a shell `set` is a parsing error.
 The simulator's seeded price is the scenario's own, and `min_price` /
 `min_avg_daily_volume` stay unset (0.0) until the risk story reads them.
+
+The report also carries a **competing signals** section (SS-22): a signal the
+risk governor refused, with the code and the detail. A burst in which one signal
+is taken and the rest refused is only useful if the operator can see which was
+taken and why the others were not.
 
 **These are synthetic scenarios.** They demonstrate the execution and reporting
 path; they say nothing about profitability, and no live-readiness claim follows
@@ -275,6 +288,8 @@ rust-stock/
 | D8 | `RulesScorer` reports `p_edge` 0/1, `expected_net_bps` 0 and `event_type: Other` | It reports the deterministic gates' verdict, not a probability or a forecast, and it does not classify event types — telling a guidance cut from a guidance raise is what the learned backends are for. Inventing any of the three here would turn a threshold into a return estimate. |
 | D9 | The briefing viewer renders **no text** fields | `src/briefing/view.rs` (SS-42) displays `BriefingText` and its `source_doc_ids` when they exist, but nothing fills them yet: that is L4's offline crunch pipeline, which is blocked on owner decision D7. The viewer labels the gap `NOT-AVAILABLE: L4 owns the text-crunch pipeline` in the provenance block rather than rendering an empty field as if a model had written it. |
 | D10 | `--briefing` is a CLI flag, not a web page | W6 renders briefings from a committed JSONL history fixture, offline. The web surface is W1–W3, which need T6 (decision decoupled from execution) and T11 (metrics rewrite) first. Same rendering code serves both; only the transport differs. |
+| D11 | The risk governor's limits are not spec numbers | Addendum §3.4 asks for a governor owning buying power, exposure, positions/day and daily loss but records no values for them, so `[risk_governor]` in `config/risk.toml` holds numbers chosen to make the SS-22 stress scenario assertable, not a real risk appetite. `max_positions` is **not** duplicated there — it stays in `[risk]` and the governor reads it from there. |
+| D12 | `submit_buy` keeps its reservation on a transport failure | A timeout leaves it unknown whether the venue took the order, so releasing the capital could let a second order believe it is free. A temporarily-committed balance is the safer failure. |
 
 ## Dependencies
 

@@ -37,7 +37,7 @@ use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
 use crate::persistence::{AuditRecord, AuditWriter, InMemoryAuditWriter};
 use crate::positions::{ExitManager, ExitReason, PositionTracker};
-use crate::risk::{CircuitBreaker, PreTradePolicy, RiskLimits};
+use crate::risk::{CircuitBreaker, GovernorSnapshot, PreTradePolicy, RiskGovernor, RiskLimits};
 use crate::strategy::Evaluator;
 use crate::telemetry::metric_registry::{
     DECISION_TO_ORDER_SUBMIT_MS, MetricRegistry, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,
@@ -65,6 +65,10 @@ pub struct Engine {
     config: AppConfig,
     evaluator: Evaluator,
     limits: RiskLimits,
+    /// The governor: one owner of every limit that competes for capital
+    /// (SS-22). `RiskLimits` above is the per-order check; this is the
+    /// across-orders one, and it is the only thing that may commit capital.
+    governor: RiskGovernor,
     pre_trade: PreTradePolicy,
     exits: ExitManager,
     breaker: CircuitBreaker,
@@ -93,6 +97,12 @@ pub struct Engine {
     /// A position that cannot be sold is held open and flagged, never retried in
     /// a loop (SS-21). A value of `u32::MAX` means "gave up and alerted".
     stalled_exits: HashMap<Symbol, u32>,
+    /// Signals the governor refused, with the reason (SS-22).
+    ///
+    /// The §3.5 "which signals were taken versus skipped" report needs this to
+    /// survive past the log line: a burst that is refused must be visible in the
+    /// session report, not only in stderr.
+    governor_denials: Vec<(Uuid, &'static str, String)>,
 }
 
 impl Engine {
@@ -119,6 +129,7 @@ impl Engine {
 
         let evaluator = Evaluator::new();
         let limits = RiskLimits::from_config(&config.risk);
+        let governor = RiskGovernor::new(config.risk_governor.clone());
         let pre_trade = PreTradePolicy::from_config(&config.pre_trade);
         let exits = ExitManager::holding_time_only(config.risk.max_holding_secs);
         let breaker = CircuitBreaker::new(
@@ -139,6 +150,7 @@ impl Engine {
             config,
             evaluator,
             limits,
+            governor,
             pre_trade,
             exits,
             breaker,
@@ -153,6 +165,7 @@ impl Engine {
             broker,
             simulator,
             stalled_exits: HashMap::new(),
+            governor_denials: Vec::new(),
         }
     }
 
@@ -227,6 +240,16 @@ impl Engine {
     #[must_use]
     pub fn position_tracker(&self) -> &PositionTracker {
         &self.positions
+    }
+
+    /// Mutable access to the position tracker.
+    ///
+    /// Exists for the SS-22 stress test, which must seed a position that is
+    /// already past its holding deadline so the exit path runs *before* the
+    /// burst's entries. Production code has no caller: the engine itself is the
+    /// only thing that opens and closes positions. Delete it with that caller.
+    pub fn position_tracker_mut(&mut self) -> &mut PositionTracker {
+        &mut self.positions
     }
 
     /// Every audited record so far: decisions, orders and latency samples.
@@ -343,6 +366,17 @@ impl Engine {
             // spec budgets the cache lookup as its own stage.
             self.drain_quote_cache(&mut cache_rx);
             stages.mark(Mono::now(), STAGE_CACHE_LOOKUP_MS);
+
+            // A new trading day rolls the governor's daily counters. Done here
+            // rather than on a timer so the reset happens on a real event and a
+            // test can cross the boundary deterministically (SS-22).
+            self.governor.roll_day(Utc::now());
+
+            // Exits before entries, always. Sweeping *every* open position
+            // rather than only this event's symbol is what makes the ordering
+            // hold under contention: without it a burst that opens a second
+            // symbol would never reconsider the first symbol's exit (SS-22).
+            self.sweep_exits().await;
 
             // Audit failures must never break the trading loop: the order path is
             // worth more than the record, so the error is counted rather than
@@ -473,7 +507,6 @@ impl Engine {
         }
     }
 
-    /// Apply the exit policy to any position held on the event's symbol.
     /// Deterministic order id for closing a position.
     ///
     /// Derived from the position's own identity rather than a fresh UUID, so a
@@ -512,6 +545,81 @@ impl Engine {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         Uuid::from_u128(u128::from(hash))
+    }
+
+    /// Apply the exit policy to every open position, in the order they were
+    /// opened.
+    ///
+    /// This is the sweep that makes "exits before entries" true under
+    /// contention (SS-22 AC2). `consider_exits` alone only looks at the symbol
+    /// the arriving event is about, so a burst that opens a second symbol would
+    /// never reconsider the first one's exit: the exit would sit unexecuted
+    /// while new entries were taken. Sweeping every position at the top of the
+    /// iteration means a position whose exit rule has fired is closed before any
+    /// new capital is committed.
+    ///
+    /// Symbols are visited in entry order so the sweep is deterministic: the
+    /// same set of positions always produces the same sequence of exit orders.
+    async fn sweep_exits(&mut self) {
+        // Cloned so the borrow of `self.positions` ends before the submissions,
+        // each of which needs `&mut self`.
+        let mut held: Vec<Position> = self
+            .positions
+            .symbols()
+            .into_iter()
+            .filter_map(|symbol| self.positions.get(symbol).cloned())
+            .collect();
+        // Entry order, oldest first: an older position has been at risk longer
+        // and has the stronger claim on the exit head.
+        held.sort_by_key(|position| position.entry_time);
+
+        for position in held {
+            // A synthetic event, because `consider_exits` is keyed on one. The
+            // id is derived from the position rather than minted, so a sweep
+            // that visits the same position twice cannot produce two exits.
+            let event = NewsEvent {
+                id: Self::exit_order_id(position.symbol, position.entry_time, position.quantity),
+                symbol: position.symbol,
+                published_at: Utc::now(),
+                source: "exit-sweep".into(),
+                headline: String::new(),
+                body_summary: String::new(),
+                sentiment: crate::model::Sentiment::Neutral,
+                sentiment_score: 0.0,
+                category: crate::model::NewsCategory::Other,
+                confidence: 0.0,
+            };
+            self.consider_exits(&event, Some(&position)).await;
+        }
+    }
+
+    /// What the risk governor is holding right now (SS-22).
+    ///
+    /// Read-only, so a report can show reserved cash, gross exposure, per-day
+    /// openings and realised P&L without being able to move any of them.
+    #[must_use]
+    pub fn governor_snapshot(&self) -> GovernorSnapshot {
+        self.governor.snapshot()
+    }
+
+    /// How many times each governor denial has fired, sorted by code.
+    ///
+    /// The §3.5 "deny counts by reason" report: an operator reading a burst
+    /// needs to see that nineteen signals were refused for `MAX_POSITIONS`, not
+    /// just that they were refused.
+    #[must_use]
+    pub fn governor_deny_counts(&self) -> Vec<(&'static str, u64)> {
+        self.governor.deny_counts()
+    }
+    /// Signals the governor refused, with the reason (SS-22).
+    ///
+    /// Each entry is the event id, the stable denial code and the detail. This
+    /// is the competing-signal half of the 3.5 report: an operator reading a
+    /// burst needs to know *why* a signal was skipped, and that reason must
+    /// survive a log line into the session report.
+    #[must_use]
+    pub fn governor_denials(&self) -> Vec<(Uuid, &'static str, String)> {
+        self.governor_denials.clone()
     }
 
     /// Evaluate the exit rules for a position and, if one fires, submit the
@@ -611,6 +719,31 @@ impl Engine {
                     .find(|row| Symbol::from_registered(&row.symbol) == Some(event.symbol))
                     .map(|row| row.currency.clone())
                     .unwrap_or_else(|| "USD".to_string());
+
+                // The governor learns the position is gone: its entry reservation
+                // is released and the realised P&L it produced is booked, which is
+                // what the daily-loss limit counts against (SS-22).
+                //
+                // Scaled to what actually sold, not to the position's full size.
+                // A partial exit leaves the remainder open, and that remainder is
+                // still exposure the governor must keep counted: releasing the
+                // whole entry reservation would free capital a position still
+                // holds, which is the same leak the governor exists to prevent.
+                //
+                // The P&L is normalised into the base currency *first*, because a
+                // DKK loss has to be comparable to a DKK limit and summing raw
+                // P&L across currencies would compare DKK to SEK as if they were
+                // the same unit (SS-10).
+                let entry_notional = f64::from(sold) * position.avg_entry_price;
+                let currency_parsed = crate::venues::Currency::parse(&currency)
+                    .unwrap_or_else(|_| self.config.fx_cache().0.base().clone());
+                let net_pnl_base = self
+                    .config
+                    .fx_cache()
+                    .0
+                    .to_base(net_pnl, &currency_parsed, Utc::now())
+                    .unwrap_or(net_pnl);
+                self.governor.settle_close(entry_notional, net_pnl_base);
 
                 if let Err(err) = self.audit.record(AuditRecord::Exit {
                     event_id: event.id,
@@ -780,6 +913,34 @@ impl Engine {
             return false;
         }
 
+        // The governor runs *after* the per-order caps and *before* the broker,
+        // because it is the limit that needs to know about every other order at
+        // once. Nothing here may submit without a reservation: an order that
+        // bypasses it is the exact breach the multi-symbol scenario proves
+        // cannot happen (SS-22 AC1).
+        //
+        // `max_positions` is passed in from `[risk]` rather than duplicated in
+        // the governor's own config, so there is exactly one cap on the same
+        // quantity (SS-22).
+        let notional = order.notional(reference_price);
+        if let Err(denial) = self.governor.reserve(
+            notional,
+            self.positions.len(),
+            self.config.risk.max_positions,
+        ) {
+            // Recorded as a decision-time rejection detail so a competing-signal
+            // report can show *which* limit refused it, not just that one did.
+            tracing::warn!(
+                symbol = %event.symbol,
+                reason = %denial.as_str(),
+                detail = %denial.detail(),
+                "risk governor refused the order"
+            );
+            self.governor_denials
+                .push((event.id, denial.as_str(), denial.detail()));
+            return false;
+        }
+
         let mut manager = OrderManager::new(std::sync::Arc::clone(&self.broker));
         match manager.submit(order.clone()).await {
             Ok(ack) if ack.accepted => {
@@ -789,11 +950,13 @@ impl Engine {
                 // venue knows. That is what keeps this path identical between
                 // paper and the simulator (SS-19 AC1).
                 let Some(fill) = ack.fill_price else {
-                    // Accepted but not filled: a limit still resting. Nothing to
-                    // open, and not a failure.
+                    // Accepted but not filled: a limit still resting. The
+                    // reservation is returned, because nothing was bought and
+                    // nothing is at risk.
+                    self.governor.release(notional);
                     tracing::info!(
                         symbol = %event.symbol,
-                        "order accepted and resting (no fill yet)"
+                        "order accepted and resting (no fill yet); reservation released"
                     );
                     return false;
                 };
@@ -803,6 +966,11 @@ impl Engine {
                     quantity
                 };
                 if filled != quantity {
+                    // A partial fill is a partial reservation: the unfilled
+                    // part never became exposure, so it goes back.
+                    let unfilled_notional =
+                        notional * (f64::from(quantity) - f64::from(filled)) / f64::from(quantity);
+                    self.governor.release(unfilled_notional);
                     tracing::info!(
                         symbol = %event.symbol,
                         requested = quantity,
@@ -810,11 +978,15 @@ impl Engine {
                         "partial fill"
                     );
                 }
+                // A filled buy becomes a position, and the reservation stays
+                // held against it until the position is closed.
+                let filled_notional = notional * f64::from(filled) / f64::from(quantity);
                 tracing::info!(
                     symbol = %event.symbol,
                     quantity = filled,
                     fill_price = fill,
                     venue = self.broker.name(),
+                    notional = %filled_notional,
                     "order filled"
                 );
                 let position = self.positions.open(Position {
@@ -825,8 +997,23 @@ impl Engine {
                     entry_time: Utc::now(),
                     triggered_by: event.id.to_string(),
                 });
-                if position.is_some() {
-                    tracing::warn!(symbol = %event.symbol, "replaced an existing position");
+                if let Some(replaced) = position {
+                    // A replacement here means the governor let a second
+                    // position through, which is the breach SS-22 exists to
+                    // prevent. It is an alarm, not a warning: the position that
+                    // was there is being dropped without ever being sold, so
+                    // the operator must see it.
+                    tracing::error!(
+                        symbol = %event.symbol,
+                        replaced_quantity = replaced.quantity,
+                        "risk governor allowed a second concurrent position; the replaced position is dropped without being sold"
+                    );
+                    // The order still stands -- the venue has filled it -- but
+                    // the governor's reservation must match what is actually
+                    // held, so it is released rather than left committed
+                    // against a position that no longer exists.
+                    self.governor.release(notional);
+                    return false;
                 }
                 if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
                     self.audit_failures += 1;
@@ -836,14 +1023,20 @@ impl Engine {
             }
             Ok(ack) => {
                 // Not accepted, but the venue answered: this is a rejection, not
-                // an outage, so it does not trip the breaker.
+                // an outage, so it does not trip the breaker. Nothing was
+                // bought, so the reservation goes back.
+                self.governor.release(notional);
                 self.breaker.record(true);
                 tracing::warn!(symbol = %event.symbol, message = %ack.message, "venue accepted the call but not the order");
                 false
             }
             Err(err) => {
+                // A transport failure or timeout: the order may or may not have
+                // been accepted, so the reservation is *kept*. Releasing it
+                // could let a second order believe the cash is free, which is a
+                // worse failure than a temporarily-committed balance.
                 self.breaker.record(false);
-                tracing::error!(symbol = %event.symbol, %err, "order submission failed");
+                tracing::error!(symbol = %event.symbol, %err, "order submission failed; reservation held");
                 false
             }
         }
