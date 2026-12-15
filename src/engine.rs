@@ -241,7 +241,16 @@ impl Engine {
     /// through.
     #[must_use]
     pub fn with_broker(mut self, broker: std::sync::Arc<dyn crate::execution::Broker>) -> Self {
-        self.broker = broker;
+        // Rebuild `orders` as well as `broker`: `orders` is the thing that
+        // actually submits, and it holds its own `Arc` to the venue it was built
+        // with. Replacing only `self.broker` left the manager submitting through
+        // the *original* broker, so the seam silently did nothing — the caller
+        // believed it had swapped the venue while every order still went to
+        // paper. Found while writing SS-46's path tests, which submit through a
+        // stub and saw it never called.
+        self.broker = std::sync::Arc::clone(&broker);
+        self.simulator = None;
+        self.orders = OrderManager::new(broker);
         self
     }
 
@@ -1094,12 +1103,26 @@ impl Engine {
                 false
             }
             Err(err) => {
-                // A transport failure or timeout: the order may or may not have
-                // been accepted, so the reservation is *kept*. Releasing it
-                // could let a second order believe the cash is free, which is a
-                // worse failure than a temporarily-committed balance.
+                // A *rejection* is not an outage: the venue answered and the
+                // answer was no, so nothing was bought and the reservation goes
+                // back. Holding it here would mean every refused order
+                // permanently shrank the buying power, and the governor's own
+                // report would show cash committed to positions that do not
+                // exist. Found by SS-46's path tests.
+                //
+                // A transport failure or timeout is different: the order may or
+                // may not have been accepted, so the reservation is *kept*.
+                // Releasing it could let a second order believe the cash is
+                // free, which is a worse failure than a temporarily-committed
+                // balance.
+                if err.is_retryable() {
+                    self.breaker.record(false);
+                    tracing::error!(symbol = %event.symbol, %err, "order submission failed; reservation held");
+                    return false;
+                }
+                self.governor.release(notional);
                 self.breaker.record(false);
-                tracing::error!(symbol = %event.symbol, %err, "order submission failed; reservation held");
+                tracing::warn!(symbol = %event.symbol, %err, "venue refused the order; reservation released");
                 false
             }
         }
