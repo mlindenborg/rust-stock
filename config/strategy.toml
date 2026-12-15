@@ -10,15 +10,16 @@ enable_virtual_exchange = false   # deterministic simulator for replay / stress 
 
 # Headline tokens that must appear for an event to qualify (spec §7).
 #
-# NOT READ BY ANYTHING YET. Moved to top level in SS-52 because it used to sit
-# below [latency_targets], where TOML made it that section's key rather than
-# AppConfig's - so it never deserialized and was dead config twice over, unread
-# by code AND in the wrong place in the file. Now it at least parses.
+# READ by the evaluator since SS-58. An event whose headline contains
+# none of these is refused with KEYWORD_MISSING.
 #
-# Turning the gate ON is a behaviour change that needs its own story: the
-# shipped fixtures' headlines do not contain these tokens, so enabling it changes
-# which events qualify and invalidates the documented demo output. Until then,
-# use [strategy].keywords to configure a keyword gate.
+# Moved to top level in SS-52 because it used to sit below [latency_targets],
+# where TOML made it that section's key rather than AppConfig's - so it never
+# deserialized and was dead config twice over, unread by code AND in the wrong
+# place in the file.
+#
+# [strategy].keywords overrides this list when non-empty, so a sweep can replace
+# the shipped tokens without editing them.
 news_keywords = [
     "earnings",
     "guidance",

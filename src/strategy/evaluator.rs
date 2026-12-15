@@ -86,18 +86,19 @@ impl Evaluator {
     /// `default()`, so `strategy.toml` had no effect at all and a calibration
     /// sweep meant a rebuild.
     ///
-    /// ## The keyword gate is deliberately left off
+    /// ## Where the keyword list comes from (SS-58)
     ///
-    /// `[strategy].keywords` is empty by default, and an empty list means "any
-    /// headline qualifies" — which is the behaviour `EventFilter::default()`
-    /// already had. Wiring the *other* keyword list would be a behaviour change
-    /// this story did not scope: the shipped fixtures' headlines
-    /// (`data/fixtures/strategy_replay.jsonl`) do not contain the tokens in
-    /// `news_keywords`, so turning that gate on changes which events qualify and
-    /// invalidates the documented demo output. `news_keywords` is also
-    /// mis-placed in the TOML (nested under `[latency_targets]`), so it never
-    /// even deserialized. Both need their own story rather than a silent change
-    /// here. The knob exists and works; setting it turns the gate on.
+    /// `[strategy].keywords` wins when it is non-empty. Otherwise the top-level
+    /// `news_keywords` is used, which is the historical home of the list and
+    /// where the shipped tokens live. Only when *both* are empty is the gate
+    /// off — an empty list means "any headline qualifies", which is what
+    /// `EventFilter::default()` did.
+    ///
+    /// The two lists exist because SS-52 put a knob in `[strategy]` while the
+    /// shipped tokens were still (mis-nested, and therefore unreadable) at top
+    /// level. Consolidating them is worth doing, but deleting either one before
+    /// the other has a reader would reproduce the dead-config finding, so both
+    /// are read and the precedence is stated here rather than implied.
     ///
     /// The values are read once at construction, so a config change needs a new
     /// evaluator. That is deliberate: mid-session threshold changes would make
@@ -106,6 +107,11 @@ impl Evaluator {
     #[must_use]
     pub fn from_config(config: &crate::config::AppConfig) -> Self {
         let strategy = &config.strategy;
+        let keywords = if strategy.keywords.is_empty() {
+            config.news_keywords.clone()
+        } else {
+            strategy.keywords.clone()
+        };
 
         Self::new()
             .with_config_version(config.config_version.clone())
@@ -113,7 +119,7 @@ impl Evaluator {
                 strategy.min_confidence,
                 strategy.min_abs_sentiment,
                 strategy.allowed_categories(),
-                strategy.keywords.clone(),
+                keywords,
             ))
             .with_thresholds(EvaluatorThresholds {
                 min_abs_sentiment: strategy.min_abs_sentiment,
