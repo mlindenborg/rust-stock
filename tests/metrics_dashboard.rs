@@ -37,15 +37,12 @@ fn every_dashboard_panel_queries_a_metric_that_exists() {
             // The metric name is everything before a label selector or a
             // function suffix like `_count`.
             let metric = expr
-                .split(|c| c == '{' || c == '[')
+                .split(['{', '['])
                 .next()
                 .unwrap_or(expr)
                 .trim()
                 .to_string();
-            let metric = metric
-                .strip_suffix("_count")
-                .unwrap_or(&metric)
-                .to_string();
+            let metric = metric.strip_suffix("_count").unwrap_or(&metric).to_string();
 
             assert!(
                 names.contains(&metric),
