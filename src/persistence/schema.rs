@@ -13,6 +13,7 @@ pub const TABLES: &[&str] = &[
     "decisions",
     "orders",
     "fills",
+    "position_closes",
     "positions",
     "latency_samples",
 ];

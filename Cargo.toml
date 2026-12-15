@@ -71,6 +71,12 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # publishes a whole new snapshot while the scoring path reads the current one
 # without taking a lock, so a refresh can never block or delay a scorer read.
 arc-swap = "1.9.5"
+
+# SQLite audit store (SS-57): the durable writer behind the AuditWriter seam.
+# Declared now that its only consumer is reachable, so the unused-dependency lint
+# stays honest. The features line below is the one the repo already prescribed.
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio", "sqlite", "macros", "migrate"] }
 hdrhistogram = "7.6.0"
 
 [dev-dependencies]

@@ -345,21 +345,22 @@ An order must clear, in order: `strategy::Evaluator` → `risk::RiskLimits`
 
 ### What the audit store is, and is not
 
-Audit rows go to an **in-memory** ring that is drained by a background thread
-(`src/persistence/writer.rs`). A slow sink cannot slow the decision path — that
-is proven by a test that wedges the sink with a condvar and then times 1,000
-`record` calls.
+There are **two** writers behind the `AuditWriter` seam:
 
-Two things this does **not** give you, stated here rather than implied:
+- `InMemoryAuditWriter` — a ring drained by a background thread. This is what
+  the engine uses. A slow sink cannot slow the decision path, which is proven by
+  a test that wedges the sink with a condvar and then times 1,000 `record` calls.
+- `SqliteAuditWriter` — WAL-mode SQLite, in batches, on its own task
+  (`src/persistence/sqlite_writer.rs`). Records survive a restart, proven by a
+  test that commits, **aborts the task with no graceful shutdown**, and then
+  reads the rows back through a fresh connection.
 
-- **Nothing survives a restart.** The audit trail is lost when the process exits.
-- **Queue overflow is counted, not silent.** The ring evicts its oldest row when
-  full and increments a counter, so a capacity problem is observable.
-
-`SqliteAuditWriter` exists as a 473-line file that has **never compiled** — it is
-not declared in `persistence/mod.rs` and `sqlx` is not a dependency. It is
-reference material. Wiring it or deleting it is [SS-57](https://pintle.atlassian.net/browse/SS-57);
-until then, treat "durable audit store" as unbuilt.
+**The engine still uses the in-memory writer**, so the audit trail is lost when
+the process exits. Wiring the durable one means changing the engine's audit
+field type, which is a change to `src/engine.rs`; it is tracked separately and
+not claimed here. Queue overflow is counted and exposed in both writers, and
+SQLite insert failures get their own counter beside it — a constraint violation
+is a lost audit row too, and the original code logged it and moved on.
 
 ### How latency percentiles are computed
 

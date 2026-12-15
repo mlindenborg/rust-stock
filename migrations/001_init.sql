@@ -69,6 +69,23 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 CREATE INDEX IF NOT EXISTS idx_positions_open ON positions(symbol) WHERE exit_time IS NULL;
 
+CREATE TABLE IF NOT EXISTS position_closes (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id       TEXT    NOT NULL REFERENCES events(id),
+    symbol         TEXT    NOT NULL,
+    quantity       INTEGER NOT NULL,
+    -- Both venue-reported prices: the price the position was opened at and the
+    -- price the exit filled at. Recorded, never derived later, so the number in
+    -- the audit trail is the number the engine actually saw.
+    entry_price    REAL    NOT NULL,
+    exit_price     REAL    NOT NULL,
+    -- Net of the slippage the venue charged on both legs, in `currency`.
+    net_pnl        REAL    NOT NULL,
+    currency       TEXT    NOT NULL,
+    reason_code    TEXT    NOT NULL,      -- see strategy::reason_codes
+    closed_at      TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS latency_samples (
     event_id        TEXT    NOT NULL REFERENCES events(id),
     feed_to_rules_us REAL,
