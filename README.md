@@ -290,6 +290,7 @@ rust-stock/
 | D10 | `--briefing` is a CLI flag, not a web page | W6 renders briefings from a committed JSONL history fixture, offline. The web surface is W1–W3, which need T6 (decision decoupled from execution) and T11 (metrics rewrite) first. Same rendering code serves both; only the transport differs. |
 | D11 | The risk governor's limits are not spec numbers | Addendum §3.4 asks for a governor owning buying power, exposure, positions/day and daily loss but records no values for them, so `[risk_governor]` in `config/risk.toml` holds numbers chosen to make the SS-22 stress scenario assertable, not a real risk appetite. `max_positions` is **not** duplicated there — it stays in `[risk]` and the governor reads it from there. |
 | D12 | `submit_buy` keeps its reservation on a transport failure | A timeout leaves it unknown whether the venue took the order, so releasing the capital could let a second order believe it is free. A temporarily-committed balance is the safer failure. |
+| D13 | The event publisher is not wired into the engine yet | SS-37 (W1) builds `src/publish/` — the bounded drop-oldest channel, the `EngineEvent` envelope and the drop counter — and SS-37's acceptance criteria are all about that machinery, so they are met and tested. But the ticket depends on T6 (decision decoupled from execution), which is unbuilt: the publish call belongs in the new execution task, not in `Engine::run` where it would be one more line in a loop that already owns too much. The engine therefore still publishes nothing. A reader attached today would see a drop counter and no events, which is the honest state: W2/W3 attach to this channel once T6 lands. |
 
 ## Dependencies
 
@@ -397,6 +398,47 @@ build emits, and the dashboard may not contain a write action. The first of
 those caught a live bug — the help-text table was misaligned by one, so a scrape
 described `realized_pnl_net` as "Feed reconnects". Nothing failed at the time:
 the two tables were the same length, so the existing length check passed.
+
+## The event publisher (W1, SS-37)
+
+Spec §14 asks for a dashboard or a report. What exists here is the first half of
+one: the engine-side channel a UI would read, with no UI attached yet (see D13).
+
+```rust
+let publisher = EventPublisher::with_capacity(1024); // DEFAULT_CAPACITY
+let mut ui = publisher.subscribe(); // each subscriber gets its own cursor
+
+// Never awaited, never blocking. A slow reader cannot slow a decision.
+publisher.publish(EngineEvent::decision(
+    "NOVO-B", event_id, "SIGNAL_OK", "sentiment POSITIVE", true,
+    Some("Novo beats".into()),
+));
+
+while let Ok(event) = ui.recv().await { /* render a row */ }
+```
+
+Three properties, each of which had to be built rather than configured:
+
+**Bounded, drop-oldest.** `publish` on a full ring overwrites the oldest event
+and returns immediately. There is no path where a burst makes the caller wait.
+
+**Drops are counted, not silent.** This is the interesting one.
+`tokio::sync::broadcast`'s `send` returns `Ok` while silently overwriting the
+oldest slot — it only returns `Err` when there are *no* receivers. So a counter
+built on `send`'s result reports zero drops for a subscriber that missed every
+event, which is the exact failure W1 exists to prevent. The publisher therefore
+keeps its own monotonic write position and each `Subscriber` keeps its read
+position, and `publish` charges each reader exactly the number of events tokio
+has overwritten on its behalf. `tests/event_publisher.rs` cross-checks the total
+against tokio's own `Lagged(n)` report, so two independent accounts of the same
+loss must agree.
+
+**No await on the publish path.** `publish` is a plain `&self` method: one
+non-blocking ring write, two counter reads and a lock over a two-element vector.
+A test cannot observe "does not await", so the AC is met structurally and the
+module doc says so; what the tests *do* assert is that every publish into a full
+ring with a stalled reader returns, and that the drop count is exact rather than
+approximate.
 
 ## Audit and latency instrumentation
 
