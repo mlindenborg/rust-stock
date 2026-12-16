@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::cache::InstrumentCache;
+use crate::cache::{InstrumentCache, QuoteSlots};
 use crate::clock::Mono;
 use crate::config::AppConfig;
 use crate::execution::{Broker, OrderManager, PaperBroker};
@@ -78,7 +78,17 @@ pub struct Engine {
     universe: Allowlist,
     /// Last quote per symbol. A single-owner map: only the event loop reads and
     /// writes it, so there is no lock on the hot path.
-    quote_cache: HashMap<Symbol, Quote>,
+    /// Latest quote per symbol (SS-51). A *slot*, not a queue: the feed task
+    /// writes the newest quote into it, always overwriting, and the event loop
+    /// reads it directly.
+    ///
+    /// It used to be a `HashMap` the loop drained from a 1,024-slot channel,
+    /// which meant nothing refreshed while news was quiet and the feed was
+    /// back-pressured during exactly those periods (handover 2 P0-9).
+    ///
+    /// Public so a test can seed a book without racing the feed task. Nothing
+    /// outside the engine writes it in production.
+    pub quote_slots: Arc<QuoteSlots>,
     latency: LatencyTracker,
     /// Named metric streams (spec §9). Updated per event, exported on demand.
     metrics: MetricRegistry,
@@ -167,7 +177,7 @@ impl Engine {
             positions: PositionTracker::new(),
             instruments,
             universe,
-            quote_cache: HashMap::new(),
+            quote_slots: Arc::new(QuoteSlots::new()),
             latency: LatencyTracker::default(),
             metrics: MetricRegistry::new(),
             audit: Arc::new(InMemoryAuditWriter::new()),
@@ -375,8 +385,11 @@ impl Engine {
             EngineError::FeedConnect(err.to_string())
         })?;
 
-        let (cache_tx, mut cache_rx) = mpsc::channel::<Quote>(1_024);
-        let cache_task: JoinHandle<()> = tokio::spawn(Self::quote_cache_task(quote_rx, cache_tx));
+        // The feed task publishes straight into the engine's slots (SS-51). There is
+        // no intermediate channel, so a burst of quotes cannot queue up behind an
+        // idle news loop and the feed is never back-pressured by it.
+        let slots = Arc::clone(&self.quote_slots);
+        let cache_task: JoinHandle<()> = tokio::spawn(Self::quote_cache_task(quote_rx, slots));
 
         while let Some(event) = news_rx.recv().await {
             // Stage timing starts here, before anything else touches the event,
@@ -384,9 +397,9 @@ impl Engine {
             let received_at = Mono::now();
             let mut stages = StageTimer::new(received_at);
 
-            // Fresh quotes are a prerequisite for evaluating this event, and the
-            // spec budgets the cache lookup as its own stage.
-            self.drain_quote_cache(&mut cache_rx);
+            // The spec budgets the cache lookup as its own stage. There is nothing to
+            // drain any more: the slot already holds the newest quote, published
+            // by the feed task the moment it arrived (SS-51).
             stages.mark(Mono::now(), STAGE_CACHE_LOOKUP_MS);
 
             // A new trading day rolls the governor's daily counters. Done here
@@ -431,7 +444,7 @@ impl Engine {
                 // is not needed — do not clone it or warn about its absence.
                 None
             } else {
-                let quote = self.quote_cache.get(&event.symbol).cloned();
+                let quote = self.quote_slots.latest(event.symbol);
                 if quote.is_none() {
                     tracing::warn!(symbol = %event.symbol, "no cached quote available");
                 }
@@ -510,22 +523,16 @@ impl Engine {
     // Internal steps
     // ------------------------------------------------------------------
 
-    /// Drain quotes the feed produced while we were busy with an event.
-    fn drain_quote_cache(&mut self, from: &mut mpsc::Receiver<Quote>) {
-        while let Ok(quote) = from.try_recv() {
-            self.quote_cache.insert(quote.symbol, quote);
-        }
-    }
-
-    /// Forward quotes from the feed into the engine's single-owner cache.
+    /// Publish quotes from the feed into the engine's latest-value slots.
     ///
-    /// A separate task, never sharing `self`: the hot path stays lock-free.
-    async fn quote_cache_task(mut rx: mpsc::Receiver<Quote>, tx: mpsc::Sender<Quote>) {
+    /// A separate task, never sharing `self`: the slots are the shared state,
+    /// and neither this task nor the event loop ever holds the lock across an
+    /// await. Overwriting is the point — an older quote has no value once a
+    /// newer one exists (SS-51).
+    async fn quote_cache_task(mut rx: mpsc::Receiver<Quote>, slots: Arc<QuoteSlots>) {
         while let Some(quote) = rx.recv().await {
             tracing::debug!(symbol = %quote.symbol, "quote received from feed");
-            if tx.send(quote).await.is_err() {
-                break; // engine went away
-            }
+            slots.publish(quote);
         }
     }
 
@@ -699,8 +706,8 @@ impl Engine {
     async fn consider_exits(&mut self, event: &NewsEvent, position: Option<&Position>) {
         let Some(position) = position else { return };
         let now = Utc::now();
-        let quote = self.quote_cache.get(&event.symbol);
-        let Some(reason) = self.exits.should_exit(position, quote, &now) else {
+        let quote = self.quote_slots.latest(event.symbol);
+        let Some(reason) = self.exits.should_exit(position, quote.as_ref(), &now) else {
             return;
         };
 
@@ -1136,24 +1143,44 @@ mod tests {
     use crate::feeds::market_data::InMemoryQuoteProvider;
     use crate::model::{NewsCategory, Sentiment};
 
+    /// SS-51: the feed task *publishes* into the slots rather than forwarding
+    /// into a channel, and a burst leaves the newest quote in the slot.
+    ///
+    /// The old test asserted a quote arrived at the far end of a channel. That
+    /// channel is gone: the task's job is now to publish the newest quote into
+    /// the engine's slots, so this is what it proves instead.
     #[tokio::test]
-    async fn quote_cache_task_forwards_until_the_feed_closes() {
-        let (upstream_tx, upstream_rx) = mpsc::channel::<Quote>(4);
-        let (forward_tx, mut forward_rx) = mpsc::channel::<Quote>(4);
+    async fn quote_cache_task_publishes_the_newest_quote() {
+        let (upstream_tx, upstream_rx) = mpsc::channel::<Quote>(16);
+        let slots = Arc::new(QuoteSlots::new());
 
-        let task = tokio::spawn(Engine::quote_cache_task(upstream_rx, forward_tx));
+        let task = tokio::spawn(Engine::quote_cache_task(upstream_rx, Arc::clone(&slots)));
 
-        upstream_tx
-            .send(InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 200.0))
-            .await
-            .unwrap();
+        // A burst of 100 quotes with no news. The channel is bounded at 16, so a
+        // send blocks only until the task drains it - which it does immediately,
+        // because publishing has no bound. Nothing queues and nothing is lost.
+        for i in 0..100u32 {
+            upstream_tx
+                .send(InMemoryQuoteProvider::mock_quote(
+                    Symbol("NOVO-B"),
+                    200.0 + f64::from(i),
+                ))
+                .await
+                .expect("the send must not block on a full channel");
+        }
 
-        let forwarded = forward_rx.recv().await.expect("quote must be forwarded");
-        assert_eq!(forwarded.symbol, Symbol("NOVO-B"));
-
-        // Closing the upstream channel ends the forwarding task cleanly.
+        // Closing the upstream channel makes the task drain what is left and
+        // exit, so awaiting it is what makes the assertion deterministic rather
+        // than a race against the task's own progress.
         drop(upstream_tx);
-        task.await.expect("forwarding task must not panic");
+        task.await.expect("publishing task must not panic");
+
+        let published = slots.latest(Symbol("NOVO-B")).expect("a quote is present");
+        assert_eq!(
+            published.ask_price,
+            InMemoryQuoteProvider::mock_quote(Symbol("NOVO-B"), 299.0).ask_price,
+            "the newest quote wins"
+        );
     }
 
     #[test]
@@ -1303,18 +1330,15 @@ mod tests {
             entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
             triggered_by: "entry-event".into(),
         });
-        engine.quote_cache.insert(
+        engine.quote_slots.publish(Quote {
             symbol,
-            Quote {
-                symbol,
-                bid_price: 101.0,
-                ask_price: 101.05,
-                bid_size: 100,
-                ask_size: 100,
-                previous_close: Some(100.0),
-                timestamp: chrono::Utc::now(),
-            },
-        );
+            bid_price: 101.0,
+            ask_price: 101.05,
+            bid_size: 100,
+            ask_size: 100,
+            previous_close: Some(100.0),
+            timestamp: chrono::Utc::now(),
+        });
 
         let event = NewsEvent {
             id: Uuid::new_v4(),
@@ -1379,18 +1403,15 @@ mod tests {
             entry_time: chrono::Utc::now(),
             triggered_by: "entry-event".into(),
         });
-        engine.quote_cache.insert(
+        engine.quote_slots.publish(Quote {
             symbol,
-            Quote {
-                symbol,
-                bid_price: 110.0, // +10%, past the 5% take-profit
-                ask_price: 110.05,
-                bid_size: 100,
-                ask_size: 100,
-                previous_close: Some(100.0),
-                timestamp: chrono::Utc::now(),
-            },
-        );
+            bid_price: 110.0, // +10%, past the 5% take-profit
+            ask_price: 110.05,
+            bid_size: 100,
+            ask_size: 100,
+            previous_close: Some(100.0),
+            timestamp: chrono::Utc::now(),
+        });
 
         let event = NewsEvent {
             id: Uuid::new_v4(),
@@ -1448,18 +1469,15 @@ mod tests {
             entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
             triggered_by: "entry-event".into(),
         });
-        engine.quote_cache.insert(
+        engine.quote_slots.publish(Quote {
             symbol,
-            Quote {
-                symbol,
-                bid_price: 101.0,
-                ask_price: 101.05,
-                bid_size: 100,
-                ask_size: 100,
-                previous_close: Some(100.0),
-                timestamp: chrono::Utc::now(),
-            },
-        );
+            bid_price: 101.0,
+            ask_price: 101.05,
+            bid_size: 100,
+            ask_size: 100,
+            previous_close: Some(100.0),
+            timestamp: chrono::Utc::now(),
+        });
 
         let event = NewsEvent {
             id: Uuid::new_v4(),
@@ -1518,18 +1536,15 @@ mod tests {
             entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
             triggered_by: "entry-event".into(),
         });
-        engine.quote_cache.insert(
+        engine.quote_slots.publish(Quote {
             symbol,
-            Quote {
-                symbol,
-                bid_price: 101.0,
-                ask_price: 101.05,
-                bid_size: 100,
-                ask_size: 100,
-                previous_close: Some(100.0),
-                timestamp: chrono::Utc::now(),
-            },
-        );
+            bid_price: 101.0,
+            ask_price: 101.05,
+            bid_size: 100,
+            ask_size: 100,
+            previous_close: Some(100.0),
+            timestamp: chrono::Utc::now(),
+        });
 
         let event = NewsEvent {
             id: Uuid::new_v4(),
@@ -1580,7 +1595,7 @@ mod tests {
         let mut engine = Engine::new(AppConfig::default());
         let symbol = Symbol("NOVO-B");
         let event = entry_event(Uuid::new_v4(), symbol);
-        engine.quote_cache.insert(symbol, entry_quote(symbol, 90.0));
+        engine.quote_slots.publish(entry_quote(symbol, 90.0));
         let quote = entry_quote(symbol, 90.0);
 
         let first = engine.submit_buy(&event, Some(&quote), 100).await;
