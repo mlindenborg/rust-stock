@@ -46,6 +46,7 @@ pub mod clock;
 pub mod config;
 pub mod engine;
 pub mod execution;
+pub mod explain;
 pub mod feeds;
 /// FX conversion into the base currency, with rate staleness (SS-10).
 pub mod fx;
