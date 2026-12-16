@@ -341,6 +341,20 @@ An order must clear, in order: `strategy::Evaluator` → `risk::RiskLimits`
 `execution::OrderManager` → `execution::idempotency` (a retry cannot double-fill)
 → `risk::CircuitBreaker` (three consecutive venue failures open a 60-second stop).
 
+## Access control and safety review
+
+W7 is a review story with teeth: the tests are the deliverable, so a checklist without a test that fails when the rule is broken is the thing handover 2 §5.1 calls out. `tests/access_review.rs` is that test.
+
+Three rules are enforced, not merely documented:
+
+1. **Bind to loopback or an explicit VPN range only.** `bind_is_permitted` is the single decision: loopback always passes, a non-loopback address passes only inside a configured CIDR range, and anything else — public, unspecified, malformed — is refused. An unpinned bind on a trading system is the difference between a demo and an incident.
+2. **Sandbox injection is the only write action.** `ALLOWED_WRITE_ROUTES` names the one route permitted to place or cancel an order. When W4 lands the injector it registers there; a write path implemented but not declared fails the build.
+3. **No secret reaches a response.** `SECRET_FIELD_NAMES` is the field-name needle list, checked against every render surface: the briefing prefix, its JSON, its human view, and an end-to-end session report.
+
+Note what is *not* asserted: there is no router table to walk, because W3/W4 are unbuilt. So rule 2 is structural — an allowlist plus the enforcement that a route not on it fails the build — rather than an assertion over routes that do not exist, which would pass by vacuity.
+
+One needle is deliberately absent, and the omission is load-bearing. A bare `token` needle fails every briefing render, because a render prints `~N tokens` for its prompt budget — a size, not a credential. The credential forms (`access_token`, `refresh_token`, `auth_token`) still match, so the rule keeps its teeth without asserting nothing.
+
 ## Metrics endpoint
 
 The registry already rendered Prometheus text; this exposes it over HTTP.
