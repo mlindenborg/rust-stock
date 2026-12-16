@@ -47,6 +47,7 @@ pub mod execution;
 pub mod feeds;
 /// FX conversion into the base currency, with rate staleness (SS-10).
 pub mod fx;
+pub mod labels;
 pub mod model;
 pub mod persistence;
 pub mod positions;
@@ -71,6 +72,7 @@ pub use execution::{Broker, PaperBroker, VirtualExchange, VirtualExchangeConfig}
 pub use feeds::market_data::{HttpQuoteFeed, MarketDataFeed, MarketDataOptions};
 pub use feeds::news::{HttpPollFeed, NewsFeed, NewsFeedOptions};
 pub use feeds::replay::{DeterministicQuoteFeed, FixtureNewsFeed};
+pub use labels::{CostAssumptions, LabelAssumptions, LabelStats, NetReturnLabel, build_dataset};
 pub use model::{
     KNOWN_SYMBOLS, NewsCategory, NewsEvent, Order, OrderSide, OrderStatus, OrderType, Position,
     Quote, RuleDecision, Sentiment, Symbol,
