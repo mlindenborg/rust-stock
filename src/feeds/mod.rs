@@ -8,11 +8,14 @@
 //! `replay` (SS-18) adds the offline fixture-driven feeds, so a run needs no
 //! network at all.
 
+pub mod envelope;
 pub mod in_memory;
 pub mod market_data;
 pub mod news;
+pub mod push;
 pub mod replay;
 
+pub use envelope::{Received, ReceivedNews, ReceivedQuote};
 pub use in_memory::{InMemoryNewsFeed, InMemoryQuoteFeed};
 pub use market_data::{
     HttpQuoteFeed, InMemoryQuoteProvider, MarketDataFeed, MarketDataOptions, QuoteFeedError,
