@@ -38,6 +38,7 @@
 //! See `README.md` for deviations from spec §11.
 
 pub mod baselines;
+pub mod bias;
 pub mod briefing;
 pub mod cache;
 pub mod capture;
