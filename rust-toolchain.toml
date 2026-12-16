@@ -1,10 +1,27 @@
 # Toolchain pin required by SS-6 acceptance criterion 1 ("cargo build,
 # cargo clippy ... and cargo test all pass on a clean checkout using the
-# pinned toolchain").
+# pinned toolchain"), and by SS-47, which replaces the channel with an exact
+# version.
 #
-# `channel = "stable"` pins the stable channel; rustup will refuse to build with
-# a nightly or beta toolchain. When the team decides to freeze an exact version,
-# replace `stable` with e.g. "1.100.1" and re-run `cargo +stable build`.
+# This pins an EXACT version, not a channel. `channel = "stable"` was the
+# previous state: it accepted any stable, so a fresh clone on a toolchain that
+# had moved on could fail in ways nobody could reproduce from the pin alone.
+# That is exactly what happened - the build failed on rustc 1.91.1 with
+# `unused_crate_dependencies = "deny"` (`extern crate anyhow is unused`), and
+# the pin said "stable", which tells a reader nothing about which compiler
+# produced it.
+#
+# The version matches the toolchain this repo's gates were last verified on
+# (rustc 1.100.1). Bumping it is a deliberate act: run `cargo fmt --all --
+# --check`, `cargo clippy --all-targets --all-features -- -D warnings` and
+# `cargo test` on the new version, then change this number. Do not bump it as
+# part of an unrelated change.
+#
+# The failing lint is now green: `unused_crate_dependencies` is `deny` in
+# Cargo.toml's `[lints.rust]` and `anyhow` is used by `src/main.rs` (the bin
+# target), so `cargo clippy --all-targets` passes on lib and bin both. Keep it
+# that way - the check whose absence let uncompiled modules accumulate
+# (audit 2026-12-13) is this one.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
