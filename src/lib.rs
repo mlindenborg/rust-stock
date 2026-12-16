@@ -59,6 +59,7 @@ pub mod scoring;
 pub mod sim;
 pub mod strategy;
 pub mod telemetry;
+pub mod training;
 /// Allowlist lookup — allowed / excluded / unknown (SS-8).
 pub mod universe;
 /// Venue profiles: MIC, sessions, tick and lot-size rules (SS-10).
