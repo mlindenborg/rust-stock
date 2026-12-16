@@ -9,6 +9,7 @@
 pub mod decision;
 pub mod event;
 pub mod instrument;
+pub mod intern;
 pub mod order;
 pub mod position;
 pub mod quote;
@@ -20,6 +21,7 @@ pub use instrument::{
     CorporateActionState, IdentityError, InstrumentId, InstrumentIdentity, InstrumentRegistry,
     InstrumentType, Isin,
 };
+pub use intern::{SymbolEntry, SymbolId, SymbolTable};
 pub use order::{Order, OrderAck, OrderSide, OrderStatus, OrderType};
 pub use position::Position;
 pub use quote::{Quote, Trade};
