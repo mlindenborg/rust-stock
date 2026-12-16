@@ -53,6 +53,7 @@ pub mod labels;
 pub mod model;
 pub mod persistence;
 pub mod positions;
+pub mod promotion;
 pub mod risk;
 /// Scoring contract: what crosses the scoring boundary (SS-26).
 pub mod scoring;
