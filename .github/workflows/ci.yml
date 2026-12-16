@@ -5,6 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Section 2.9 requires the bias suite run automatically against the current
+  # model version, nightly. It is gated on a schedule or a manual dispatch so it
+  # does not spend minutes on every pull request, but it lives in this file on
+  # purpose: a nightly suite in a separate workflow is a nightly suite nobody
+  # remembers to update when the gates change.
+  schedule:
+    # 03:00 UTC, after the US close and before the European open.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "Model version to record the run against (informational)"
+        required: false
+        type: string
 
 # A superseded run is never useful; cancel it and save the minutes.
 concurrency:
@@ -131,3 +145,17 @@ jobs:
         with:
           command: check advisories bans licenses sources
           arguments: --all-features
+  bias-nightly:
+    name: Bias suite against the current model version
+    # Scheduled or manual only. A pull request has not chosen a model version to
+    # be judged against, and running it there would spend minutes to measure a
+    # model nobody was about to promote.
+    if: github.event_name == "schedule" || github.event_name == "workflow_dispatch"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --test bias_suite --all-features
