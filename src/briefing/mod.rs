@@ -20,8 +20,10 @@
 
 pub mod build;
 pub mod contracts;
+pub mod crunch;
 pub mod fixture;
 pub mod history;
+pub mod spotcheck;
 pub mod store;
 pub mod view;
 
@@ -35,9 +37,17 @@ pub use contracts::{
     LiquidityTier, MAX_BRIEFING_TOKENS, MIN_REACTION_SAMPLE, MarketCapTier, ReactionStat,
     SCHEMA_VERSION, approx_tokens,
 };
+pub use crunch::{
+    CrunchProvenance, DraftText, TRUNCATION_MARKER, count_words, crunch_provenance, crunch_text,
+    is_empty_text, truncate_words,
+};
 pub use fixture::{FixtureHistory, HistoryRow};
 pub use history::{
     DailyBar, EventOutcome, HistoryError, HistorySource, InstrumentMeta, QuoteSnapshot,
+};
+pub use spotcheck::{
+    ReviewRecord, ReviewVerdict, SpotCheckReport, SpotCheckSample, build_report, draw_sample,
+    render as render_spot_check,
 };
 pub use store::{
     BriefingSet, BriefingStore, BriefingStoreError, RefreshError, build_generation, generation_id,
