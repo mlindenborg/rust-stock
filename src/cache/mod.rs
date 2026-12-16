@@ -6,5 +6,7 @@
 //! them has not been written. Add it back with its caller, not before.
 
 pub mod instrument_cache;
+pub mod quote_slots;
 
 pub use instrument_cache::{InstrumentCache, InstrumentInfo};
+pub use quote_slots::QuoteSlots;
