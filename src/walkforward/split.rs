@@ -430,19 +430,28 @@ mod tests {
     #[test]
     fn a_bad_config_is_rejected() {
         let rows = dataset();
-        let bad = SplitConfig { test_window: Duration::zero(), ..SplitConfig::default() };
+        let bad = SplitConfig {
+            test_window: Duration::zero(),
+            ..SplitConfig::default()
+        };
         assert!(matches!(
             split_walk_forward(rows.clone(), &bad),
             Err(SplitError::BadTestWindow)
         ));
 
-        let bad = SplitConfig { purge: Duration::seconds(-1), ..SplitConfig::default() };
+        let bad = SplitConfig {
+            purge: Duration::seconds(-1),
+            ..SplitConfig::default()
+        };
         assert!(matches!(
             split_walk_forward(rows.clone(), &bad),
             Err(SplitError::BadGap)
         ));
 
-        let bad = SplitConfig { test_window: Duration::days(400), ..SplitConfig::default() };
+        let bad = SplitConfig {
+            test_window: Duration::days(400),
+            ..SplitConfig::default()
+        };
         assert!(matches!(
             split_walk_forward(rows, &bad),
             Err(SplitError::SpanTooShort { .. })
