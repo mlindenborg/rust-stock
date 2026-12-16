@@ -17,35 +17,65 @@ env:
   # (spec §10: live trading disabled in CI and tests).
   POC_TRADING_MODE: paper
 
+# SS-47: the three gates run on BOTH the pinned toolchain from
+# rust-toolchain.toml and the latest stable. The pin proves the repo builds on
+# the version its gates were verified on; the `stable` leg catches a compiler
+# that has moved on since, which is exactly the failure the pin alone cannot
+# see. Both legs must be green for the run to mean anything.
+#
+# The toolchain list is repeated per job on purpose: GitHub Actions has no way
+# to read `rust-toolchain.toml` into a matrix axis, so a hand-synced pair that
+# can drift beats one that silently ignores the pin. Keep the version in step
+# with that file.
+
+# `live-disabled` and `deny` deliberately stay single-toolchain. The arming gate
+# must hold on any compiler that builds the crate, not only on the pinned one,
+# so pinning it would narrow what it proves; and cargo-deny does not care which
+# rustc is installed. The two legs that must agree on a version are the three
+# gates above.
+
 jobs:
   fmt:
-    name: cargo fmt --check
+    name: cargo fmt --check (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: ["1.100.1", "stable"]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.toolchain }}
           components: rustfmt
       - run: cargo fmt --all -- --check
 
   clippy:
-    name: cargo clippy -D warnings
+    name: cargo clippy -D warnings (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: ["1.100.1", "stable"]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.toolchain }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       # Fails by design on any lint or warning (spec §18).
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
-    name: cargo test
+    name: cargo test (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        toolchain: ["1.100.1", "stable"]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
       # Fails by design on any test failure.
       - run: cargo test --all-features
