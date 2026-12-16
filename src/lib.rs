@@ -37,6 +37,7 @@
 //!
 //! See `README.md` for deviations from spec §11.
 
+pub mod baselines;
 pub mod briefing;
 pub mod cache;
 pub mod capture;
@@ -62,6 +63,7 @@ pub mod telemetry;
 pub mod universe;
 /// Venue profiles: MIC, sessions, tick and lot-size rules (SS-10).
 pub mod venues;
+pub mod walkforward;
 
 pub use briefing::{
     BriefingStore, CompanyBriefing, EventType, MAX_BRIEFING_TOKENS, SCHEMA_VERSION,
