@@ -1,19 +1,24 @@
-//! The scoring seam's wire contract (addendum 2 §2.3).
+//! The scoring seam (addendum 2 §2.3).
 //!
-//! One module holds what crosses the scoring boundary: [`ScoreRequest`] in,
-//! [`ScoreOutcome`] out, carrying a [`Score`] when the backend finished in time.
+//! This module holds both halves of the seam, deliberately in that order:
 //!
-//! Deliberately **not** in this module: the `Scorer` trait, the scoring stage
-//! with its per-event deadline, the backend selection config, and the
-//! `RulesScorer` / `EncoderScorer` / `LlmScorer` implementations. Those are
-//! ticket L1 / story SS-25, which owns `rules` as the baseline and fallback and
-//! the fail-closed NO-BUY path. Splitting them keeps this story a pure
-//! data-contract change with no behavioural coupling to the engine, which is
-//! what made it safe to land while the feed review is in flight.
+//! - [`contracts`] — what crosses the boundary: [`ScoreRequest`] in,
+//!   [`ScoreOutcome`] out, carrying a [`Score`] when the backend finished in
+//!   time. Story SS-26 kept this half pure so it could land as a data-contract
+//!   change while the feed review was in flight.
+//! - [`scorer`] — the [`Scorer`] trait and the `rules` backend that is the
+//!   baseline and fallback (story SS-25 / ticket L1).
+//! - [`stage`] — the queue and per-event deadline, and the fail-closed NO-BUY
+//!   path every non-`Scored` outcome takes.
 //!
-//! The shape is already fixed so L1 does not have to move it: the trait takes a
-//! `&ScoreRequest` and a deadline and returns a `ScoreOutcome`, so a backend that
-//! cannot finish in time returns [`ScoreOutcome::Timeout`] instead of blocking.
+//! The shape is fixed so a backend cannot break it: the trait takes a
+//! `&ScoreRequest` and a deadline and returns a `ScoreOutcome`, so a backend
+//! that cannot finish in time returns [`ScoreOutcome::Timeout`] instead of
+//! blocking.
+//!
+//! The backend selection config lives in [`crate::config::ScorerConfig`],
+//! beside the rest of the config, because config owns selection and the trait
+//! owns answering.
 
 pub mod contracts;
 pub mod scorer;
