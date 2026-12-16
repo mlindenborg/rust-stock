@@ -68,6 +68,7 @@ pub mod training;
 pub mod universe;
 /// Venue profiles: MIC, sessions, tick and lot-size rules (SS-10).
 pub mod venues;
+pub mod view;
 pub mod walkforward;
 
 pub use briefing::{
