@@ -901,6 +901,16 @@ pub struct CliConfig {
     #[arg(long, default_value_t = 0)]
     pub serve_duration_secs: u64,
 
+    /// Serve the read-only live view on `ADDR` (e.g. `127.0.0.1:8080`), then
+    /// exit. Serves `/metrics` and `/healthz` alongside it, plus `/` for the
+    /// page and `/events` for its event stream.
+    ///
+    /// Implies `--sim`: the demo session runs first, and its events are
+    /// published through W1's bounded channel, so the page shows a real session
+    /// rather than an empty one (SS-39).
+    #[arg(long, value_name = "ADDR")]
+    pub serve_view: Option<String>,
+
     /// Render the briefings built from a history fixture, then exit (SS-42).
     ///
     /// Point-in-time: the briefing shown is the one that existed at `--as-of`,

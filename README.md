@@ -270,6 +270,7 @@ rust-stock/
     ├── positions/     state_machine, exit_manager
     ├── persistence/   writer, schema
     ├── telemetry/     metrics, tracing
+    ├── view/          the read-only live view page (SS-39)
     └── engine.rs      the event loop that orders the layers
 └── tests/             strategy_replay, order_state_machine, risk_limits, broker_paper
 ```
@@ -291,6 +292,7 @@ rust-stock/
 | D11 | The risk governor's limits are not spec numbers | Addendum §3.4 asks for a governor owning buying power, exposure, positions/day and daily loss but records no values for them, so `[risk_governor]` in `config/risk.toml` holds numbers chosen to make the SS-22 stress scenario assertable, not a real risk appetite. `max_positions` is **not** duplicated there — it stays in `[risk]` and the governor reads it from there. |
 | D12 | `submit_buy` keeps its reservation on a transport failure | A timeout leaves it unknown whether the venue took the order, so releasing the capital could let a second order believe it is free. A temporarily-committed balance is the safer failure. |
 | D13 | The event publisher is not wired into the engine yet | SS-37 (W1) builds `src/publish/` — the bounded drop-oldest channel, the `EngineEvent` envelope and the drop counter — and SS-37's acceptance criteria are all about that machinery, so they are met and tested. But the ticket depends on T6 (decision decoupled from execution), which is unbuilt: the publish call belongs in the new execution task, not in `Engine::run` where it would be one more line in a loop that already owns too much. The engine therefore still publishes nothing. A reader attached today would see a drop counter and no events, which is the honest state: W2/W3 attach to this channel once T6 lands. |
+| D14 | The live view's stream is not live yet | SS-39 (W3) serves the page and its `/events` stream, and `--serve-view` seeds the stream with the demo session's rows so a human opening it sees a real session rather than an empty table. Those rows carry `Uuid::nil()` because `SessionReport` keeps no event ids — the page is not claiming a correlation with the audit trail that does not exist. The connection is genuinely live (an event published after the server starts reaches a connected tab within a second, which is AC1 and is tested over a socket), but the only source is the run that just finished: the engine publishes nothing until T6 lands (D13). Two further limits: the rows are published into the ring before any tab has subscribed, so the page's drop counter is fixed at zero rather than reporting five "drops" no reader ever experienced; and the event rows are rendered server-side from the session report, which marks positions to the bid but does not record an event's own provider timestamp, so provider → receive stays a labelled gap. |
 
 ## Dependencies
 
@@ -439,6 +441,46 @@ A test cannot observe "does not await", so the AC is met structurally and the
 module doc says so; what the tests *do* assert is that every publish into a full
 ring with a stalled reader returns, and that the drop count is exact rather than
 approximate.
+
+## The read-only live view (W3, SS-39)
+
+Spec §14 asks for a dashboard or a report. W2 (SS-38) serves the numbers; W3
+serves the view that puts the three latencies beside the decisions and the
+positions.
+
+```bash
+# Run the demo session, then serve the page until Ctrl-C.
+cargo run --release -- --serve-view 127.0.0.1:8080
+
+# Or for a fixed window, which is what a scripted check wants.
+cargo run --release -- --serve-view 127.0.0.1:8080 --serve-duration-secs 60
+```
+
+Four routes, no others: `/`, `/events` (the stream), `/metrics` and `/healthz`.
+A page reached at `/` renders the event stream, the positions marked to the bid,
+both P&L figures, and the latency panel.
+
+**Read-only, enforced by the server and not by the page.** There is no form,
+button or write method in the page — `EventSource` can only issue GETs — and a
+`POST` to any route is refused with a 400. The one write action in the whole
+system is the sandbox injector (W4), which is a separate story on purpose.
+
+**A slow tab cannot affect the engine.** The stream reads W1's bounded
+drop-oldest broadcast, so a tab that stops reading is dropped by the publisher
+and counted in the counter the page itself displays. Each tab gets its own
+subscription, so one stalled tab neither starves nor advances another.
+
+**Every BUY/NO-BUY row carries its reason code**, by construction rather than by
+hope: a decision with no reason code is not rendered at all. It is dropped
+server-side, so the row cannot reach a tab, and the same rule applies to the
+stream. This is SS-20's rule applied to a second surface.
+
+**The three latency numbers are shown as three numbers — one real, two named
+gaps.** Only `receive → ack` is measured today: it is the session's end-to-end
+total. `provider → receive` is not instrumented anywhere (T3 / SS-48), and
+`receive → decision` exists only as a session total rather than per segment
+(T6). Each gap renders as `NOT-AVAILABLE: <reason> · <owner>` rather than as a
+zero, because a zero reads as "instant" and would be a lie. See D14.
 
 ## Audit and latency instrumentation
 

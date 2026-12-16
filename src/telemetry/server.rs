@@ -22,7 +22,9 @@
 //!   wrong.
 //! - No POST, no PUT, no parameters, no body parsing. The only write action in
 //!   the whole system is the sandbox injector (W4), and it is not here.
-//! - No keep-alive, no chunked encoding, no HEAD. A scrape client is satisfied.
+//! - No keep-alive, no chunked encoding, no HEAD — except for `/events`, which
+//!   is one long-lived server-sent-event stream and needs the connection held
+//!   open. That is the one exception, and it is a read.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,11 +34,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::metric_registry::MetricRegistry;
+use crate::publish::EventPublisher;
+use crate::view::ViewState;
 
 /// Route served on `/metrics`.
 pub const METRICS_PATH: &str = "/metrics";
 /// Route served on `/healthz`.
 pub const HEALTHZ_PATH: &str = "/healthz";
+/// Route served for the read-only live view page (SS-39 / W3).
+pub const VIEW_PATH: &str = "/";
+/// Route streamed for the live view's event rows (SS-39 / W3).
+pub const EVENTS_PATH: &str = "/events";
 
 /// The Prometheus text exposition `Content-Type`.
 ///
@@ -127,6 +135,10 @@ pub enum MetricsServerError {
 /// duration of a render — never across a socket write. A client that reads
 /// slowly therefore cannot stall the engine's metrics writers.
 ///
+/// `view` is the live view (SS-39). `None` serves `/metrics` and `/healthz`
+/// only, which is what the metrics-only path and its tests want; the view routes
+/// are added when a caller supplies one.
+///
 /// # Errors
 ///
 /// [`MetricsServerError`] for a refused bind, an I/O failure, or a shutdown
@@ -134,6 +146,7 @@ pub enum MetricsServerError {
 pub async fn serve(
     config: MetricsServerConfig,
     registry: Arc<RwLock<MetricRegistry>>,
+    view: Option<ViewHandle>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), MetricsServerError> {
     config.validate()?;
@@ -156,6 +169,7 @@ pub async fn serve(
     tracing::info!(
         bind = %config.bind,
         path = METRICS_PATH,
+        view = view.is_some(),
         "metrics endpoint serving"
     );
 
@@ -171,12 +185,15 @@ pub async fn serve(
                     reason: e.to_string(),
                 })?;
                 let registry = Arc::clone(&registry);
+                let view = view.clone();
                 // One task per connection: a slow reader must not delay the
                 // next scrape, and a scraper that vanishes mid-read must not
-                // take the accept loop with it.
+                // take the accept loop with it. This is also what keeps a
+                // stalled `/events` tab from consuming a connection slot
+                // forever in the accept loop itself.
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, &registry, peer).await {
-                        tracing::debug!(%peer, %err, "metrics connection failed");
+                    if let Err(err) = handle_connection(stream, &registry, view.as_ref(), peer).await {
+                        tracing::debug!(%peer, %err, "connection failed");
                     }
                 });
             }
@@ -184,10 +201,26 @@ pub async fn serve(
     }
 }
 
+/// The live view half of the server: the page's snapshot, and the publisher the
+/// stream reads.
+///
+/// The publisher is cloned rather than shared behind a lock because
+/// [`EventPublisher`] is already a handle to shared state — wrapping it would add
+/// a lock to a path whose whole point is not taking one.
+#[derive(Clone, Debug)]
+pub struct ViewHandle {
+    /// What the page shows on load: positions, P&L and the latency panel.
+    pub state: Arc<ViewState>,
+    /// The channel the event stream reads. A slow tab is dropped by this,
+    /// silently to the tab and loudly in the counter on the page.
+    pub publisher: EventPublisher,
+}
+
 /// Read one request, write one response, close.
 async fn handle_connection(
     mut stream: TcpStream,
     registry: &RwLock<MetricRegistry>,
+    view: Option<&ViewHandle>,
     peer: SocketAddr,
 ) -> Result<(), MetricsServerError> {
     // A request line plus headers fits comfortably here. Anything larger is not
@@ -221,6 +254,46 @@ async fn handle_connection(
             respond(&mut stream, 200, EXPOSITION_CONTENT_TYPE, &body, peer).await
         }
         HEALTHZ_PATH => respond(&mut stream, 200, "text/plain", "ok\n", peer).await,
+        // The live view page. Rendered from an immutable snapshot under no lock
+        // at all: `ViewState` is built once and never mutated, so the only lock
+        // a reader could contend for is an `Arc` reference count.
+        VIEW_PATH => match view {
+            Some(view) => {
+                respond(
+                    &mut stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    &crate::view::render_page(&view.state),
+                    peer,
+                )
+                .await
+            }
+            None => {
+                respond(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    "no live view is attached to this endpoint\n",
+                    peer,
+                )
+                .await
+            }
+        },
+        // The event stream. Kept open, one frame per event, and closed only by
+        // the client or by a write failure.
+        EVENTS_PATH => match view {
+            Some(view) => stream_events(stream, &view.publisher, peer).await,
+            None => {
+                respond(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    "no live view is attached to this endpoint\n",
+                    peer,
+                )
+                .await
+            }
+        },
         _ => {
             respond(
                 &mut stream,
@@ -230,6 +303,62 @@ async fn handle_connection(
                 peer,
             )
             .await
+        }
+    }
+}
+
+/// Stream `publisher`'s events to one browser tab until it goes away.
+///
+/// ## Why a slow tab is harmless here
+///
+/// The publisher is a bounded drop-oldest ring, so a tab that stops reading is
+/// simply dropped by it and counted in the drop counter the page displays. The
+/// only thing this task does is `recv` and write: no lock is held across a
+/// write, and the accept loop is not involved after the connection is accepted.
+///
+/// A `Lagged` error means events were overwritten for this tab. That loss is
+/// already counted on the publisher, so it is not written to the stream — a
+/// frame that says "you missed something" would render as an empty row, which is
+/// the silent gap the page exists to avoid. The count on the page carries it.
+async fn stream_events(
+    mut stream: TcpStream,
+    publisher: &EventPublisher,
+    peer: SocketAddr,
+) -> Result<(), MetricsServerError> {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+    if let Err(e) = stream.write_all(head.as_bytes()).await {
+        return Err(MetricsServerError::from_io(e, peer));
+    }
+    if let Err(e) = stream.flush().await {
+        return Err(MetricsServerError::from_io(e, peer));
+    }
+
+    // One subscription per tab, so each tab has its own cursor and one stalled
+    // tab cannot advance or starve another.
+    let mut subscriber = publisher.subscribe();
+
+    loop {
+        match subscriber.recv().await {
+            Ok(event) => {
+                // `None` is a row the page refuses to show — a decision with no
+                // reason code. It is not written, so the tab never renders an
+                // unexplainable decision.
+                if let Some(payload) = crate::view::event_sse_payload(&event) {
+                    if let Err(e) = stream.write_all(payload.as_bytes()).await {
+                        // A closed tab is a normal end, not a server failure.
+                        tracing::debug!(%peer, %e, "event stream client went away");
+                        return Ok(());
+                    }
+                    if let Err(e) = stream.flush().await {
+                        return Err(MetricsServerError::from_io(e, peer));
+                    }
+                }
+            }
+            // The publisher is gone: the server is shutting down.
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            // Already counted on the publisher; see the note above.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
         }
     }
 }
@@ -346,7 +475,7 @@ mod tests {
 
         let port = 19_091;
         let config = config_with(port);
-        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+        let server = tokio::spawn(serve(config, registry, None, shutdown_rx));
 
         // Bind before scraping, so a slow CI does not race the connection.
         let mut attempts = 0;
@@ -382,7 +511,7 @@ mod tests {
 
         let port = 19_092;
         let config = config_with(port);
-        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+        let server = tokio::spawn(serve(config, registry, None, shutdown_rx));
 
         let mut attempts = 0;
         let response = loop {
@@ -436,7 +565,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let port = 19_093;
         let config = config_with(port);
-        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+        let server = tokio::spawn(serve(config, registry, None, shutdown_rx));
 
         let mut attempts = 0;
         let response = loop {
@@ -505,7 +634,7 @@ mod tests {
             allow_public_bind: false,
         };
 
-        let result = serve(config, registry, shutdown_rx).await;
+        let result = serve(config, registry, None, shutdown_rx).await;
         assert_eq!(
             result,
             Err(MetricsServerError::PublicBindRefused {
@@ -523,7 +652,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let port = 19_094;
         let config = config_with(port);
-        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+        let server = tokio::spawn(serve(config, registry, None, shutdown_rx));
 
         let mut attempts = 0;
         let response = loop {
@@ -569,7 +698,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let port = 19_095;
         let config = config_with(port);
-        let server = tokio::spawn(serve(config, registry, shutdown_rx));
+        let server = tokio::spawn(serve(config, registry, None, shutdown_rx));
 
         let mut attempts = 0;
         let response = loop {
@@ -622,7 +751,7 @@ mod tests {
             .expect("client writes a request");
         client.flush().await.expect("flush");
 
-        let result = handle_connection(server, &registry, peer).await;
+        let result = handle_connection(server, &registry, None, peer).await;
         assert!(
             matches!(
                 result,
