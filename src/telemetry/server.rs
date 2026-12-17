@@ -45,6 +45,14 @@ pub const HEALTHZ_PATH: &str = "/healthz";
 pub const VIEW_PATH: &str = "/";
 /// Route streamed for the live view's event rows (SS-39 / W3).
 pub const EVENTS_PATH: &str = "/events";
+/// Route served for the company list (SS-68 / C1).
+pub const COMPANIES_PATH: &str = "/companies";
+/// Route prefix served for one company's detail page (SS-68 / C1).
+///
+/// A prefix, not a full path: the id is the `(venue, ticker)` pair, so the
+/// route is `/company/XCSE.NOVO-B` and the match has to take the remainder of
+/// the path rather than a fixed string.
+pub const COMPANY_PATH_PREFIX: &str = "/company/";
 
 /// The Prometheus text exposition `Content-Type`.
 ///
@@ -214,6 +222,34 @@ pub struct ViewHandle {
     /// The channel the event stream reads. A slow tab is dropped by this,
     /// silently to the tab and loudly in the counter on the page.
     pub publisher: EventPublisher,
+    /// One company's page, keyed by its `venue.ticker` id (SS-68).
+    ///
+    /// Immutable, like `state`: a page is built once from a finished run and
+    /// then only read, so two clients asking for the same company see the same
+    /// page with no lock between them.
+    pub company_pages: std::collections::HashMap<String, crate::company::CompanyPage>,
+    /// The company list rows, in the order they should be listed (SS-68).
+    pub company_rows: Vec<crate::company::CompanyRow>,
+    /// The instant the pages were rendered at, for the ages shown on them.
+    pub rendered_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ViewHandle {
+    /// A handle with no company pages attached.
+    ///
+    /// The metrics-and-live-view-only path: `--serve-metrics` and its tests
+    /// want `/` and `/events` and nothing else, and constructing a company
+    /// page for them would be work with no caller.
+    #[must_use]
+    pub fn without_companies(state: Arc<ViewState>, publisher: EventPublisher) -> Self {
+        Self {
+            state,
+            publisher,
+            company_pages: std::collections::HashMap::new(),
+            company_rows: Vec::new(),
+            rendered_at: chrono::Utc::now(),
+        }
+    }
 }
 
 /// Read one request, write one response, close.
@@ -289,6 +325,71 @@ async fn handle_connection(
                     404,
                     "text/plain",
                     "no live view is attached to this endpoint\n",
+                    peer,
+                )
+                .await
+            }
+        },
+        // The company list (SS-68). Rendered from an immutable snapshot under no
+        // lock: the rows are built once and never mutated, so a reader contends
+        // only for an `Arc` reference count.
+        COMPANIES_PATH => match view {
+            Some(view) => {
+                respond(
+                    &mut stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    &crate::company::render_companies(&view.company_rows, view.rendered_at),
+                    peer,
+                )
+                .await
+            }
+            None => {
+                respond(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    "no company pages are attached to this endpoint\n",
+                    peer,
+                )
+                .await
+            }
+        },
+        // One company's page. An unknown id is a 404, not a blank page: a page
+        // that renders for an instrument that does not exist would be a page
+        // showing nothing as though it were something.
+        _ if path.starts_with(COMPANY_PATH_PREFIX) => match view {
+            Some(view) => {
+                let id = &path[COMPANY_PATH_PREFIX.len()..];
+                match view.company_pages.get(id) {
+                    Some(page) => {
+                        respond(
+                            &mut stream,
+                            200,
+                            "text/html; charset=utf-8",
+                            &crate::company::render_company_page(page),
+                            peer,
+                        )
+                        .await
+                    }
+                    None => {
+                        respond(
+                            &mut stream,
+                            404,
+                            "text/plain",
+                            &format!("no such company: {id}\n"),
+                            peer,
+                        )
+                        .await
+                    }
+                }
+            }
+            None => {
+                respond(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    "no company pages are attached to this endpoint\n",
                     peer,
                 )
                 .await

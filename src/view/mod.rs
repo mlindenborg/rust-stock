@@ -166,6 +166,24 @@ pub struct ViewState {
 }
 
 impl ViewState {
+    /// An empty state, for callers that only need the page's skeleton.
+    ///
+    /// Exists for the company-page tests, which render routes that carry a
+    /// `ViewState` alongside the company data but never read the live view's
+    /// numbers. Building it from a session report would mean driving an
+    /// engine to render a company page.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            venue: String::new(),
+            positions: Vec::new(),
+            realised_pnl_base: 0.0,
+            unrealised_pnl_base: 0.0,
+            base_currency: String::new(),
+            latency: LatencyPanel::default(),
+            dropped_events: 0,
+        }
+    }
     /// The snapshot for a finished demo session.
     ///
     /// Every field is a copy of something the session report already holds.

@@ -43,6 +43,7 @@ pub mod briefing;
 pub mod cache;
 pub mod capture;
 pub mod clock;
+pub mod company;
 pub mod config;
 pub mod engine;
 pub mod execution;

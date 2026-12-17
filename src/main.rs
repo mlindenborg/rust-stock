@@ -369,6 +369,9 @@ async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Re
         Some(ViewHandle {
             state: Arc::new(view_state),
             publisher,
+            company_pages: std::collections::HashMap::new(),
+            company_rows: Vec::new(),
+            rendered_at: Utc::now(),
         }),
         bind,
         duration_secs,
