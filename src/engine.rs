@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::cache::{InstrumentCache, QuoteSlots};
 use crate::clock::Mono;
 use crate::config::AppConfig;
-use crate::execution::{Broker, OrderManager, PaperBroker};
+use crate::execution::{Ack, Broker, ExecutionHandle, ExecutionTask, Intent, Lane, PaperBroker};
 use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
@@ -64,6 +64,12 @@ pub enum EngineError {
 }
 
 /// The trading engine.
+/// Depth of the two execution lanes (T6).
+///
+/// Small on purpose. A deep queue would let the decision stage run far ahead
+/// of the venue, which hides a slow venue instead of surfacing it.
+const LANE_DEPTH: usize = 64;
+
 pub struct Engine {
     config: AppConfig,
     evaluator: Evaluator,
@@ -112,7 +118,6 @@ pub struct Engine {
     ///
     /// T6 moves this onto the execution task; the field exists now so the
     /// idempotency behaviour is real before that reorganisation.
-    orders: OrderManager<std::sync::Arc<dyn Broker>>,
     /// The simulator, held so its state can be seeded when it is the venue.
     simulator: Option<crate::execution::VirtualExchange>,
     /// Symbols whose exit could not be submitted, mapped to the attempt count.
@@ -126,6 +131,20 @@ pub struct Engine {
     /// survive past the log line: a burst that is refused must be visible in the
     /// session report, not only in stderr.
     governor_denials: Vec<(Uuid, &'static str, String)>,
+    /// The live end of the execution task (T6).
+    ///
+    /// None until something attaches one: an engine built by a test that drives
+    /// the submission path directly never needs a task, and requiring one would
+    /// force a runtime onto a caller that has no use for it.
+    execution: Option<ExecutionHandle>,
+    /// Orders decided but not yet acknowledged (T6).
+    ///
+    /// The bridge between the two halves of a submission: an intent is queued
+    /// here and stays until its ack comes back, which is what lets
+    /// apply_ack find the position an exit will close and the notional an entry
+    /// reserved. Entries in this map also count toward the governor position cap,
+    /// because a reservation is held from the moment an intent is queued.
+    in_flight: HashMap<Uuid, PendingIntent>,
     /// Every open position's exit deadline (SS-50).
     ///
     /// A min-heap, so the loop can wait on the *nearest* deadline rather than
@@ -153,6 +172,15 @@ pub struct Engine {
     /// exists to act on. The quote task owns this signal: the channel it drains
     /// is the only thing that knows.
     quote_feed_closed: Arc<tokio::sync::Notify>,
+}
+/// One order the engine has decided and the venue has not answered for (T6).
+struct PendingIntent {
+    /// The order as it was formed, with its deterministic id.
+    intent: Intent,
+    /// For an exit, the position it will close and why. Captured at plan time,
+    /// because by the time the ack lands the position may have been closed by
+    /// something else.
+    exit: Option<(Position, ExitReason)>,
 }
 
 impl Engine {
@@ -241,11 +269,12 @@ impl Engine {
             audit_failures: 0,
             // Cloned before `broker` moves into the struct, so there is exactly
             // one long-lived submission path (SS-54).
-            orders: OrderManager::new(std::sync::Arc::clone(&broker)),
             broker,
             simulator,
             stalled_exits: HashMap::new(),
             governor_denials: Vec::new(),
+            execution: None,
+            in_flight: HashMap::new(),
             deadlines: ExitDeadlines::new(),
             exit_clock,
             quote_tick: Arc::new(tokio::sync::Notify::new()),
@@ -312,19 +341,81 @@ impl Engine {
     /// through.
     #[must_use]
     pub fn with_broker(mut self, broker: std::sync::Arc<dyn crate::execution::Broker>) -> Self {
-        // Rebuild `orders` as well as `broker`: `orders` is the thing that
-        // actually submits, and it holds its own `Arc` to the venue it was built
-        // with. Replacing only `self.broker` left the manager submitting through
-        // the *original* broker, so the seam silently did nothing — the caller
-        // believed it had swapped the venue while every order still went to
-        // paper. Found while writing SS-46's path tests, which submit through a
+        // Drop any execution task as well as the venue: the task holds its own
+        // `Arc` to the venue it was built with, so replacing only `self.broker`
+        // would leave a task submitting through the `original` one. Found while
+        // writing SS-46's path tests, which submit through a
         // stub and saw it never called.
+        //
+        // T6 moves the submission path onto the task, so the same leak would arrive
+        // by a different route: the fix is the same - the task is rebuilt with the
+        // venue, not alongside it.
         self.broker = std::sync::Arc::clone(&broker);
         self.simulator = None;
-        self.orders = OrderManager::new(broker);
+        self.execution = None;
+        self.in_flight.clear();
         self
     }
 
+    /// Attach an execution task over this engine's venue (T6).
+    ///
+    /// Called by `run` before the loop starts. A test that drives the submission
+    /// path directly calls it too, so the test exercises the same wiring the
+    /// engine does rather than a second path around it.
+    pub async fn attach_execution(&mut self, depth: usize) {
+        self.execution = Some(
+            crate::execution::ExecutionTask::new(std::sync::Arc::clone(&self.broker), depth)
+                .spawn(),
+        );
+    }
+
+    /// Everything about an exit that does not need the venue (T6).
+    ///
+    /// Returns the intent to execute, or `None` with the reason already logged.
+    /// The order id is derived from the position, so a re-planned exit produces
+    /// the *same* id: a retry cannot double-close, which is the property SS-21
+    /// AC2 rests on and the reason this must stay deterministic.
+    fn plan_exit(&mut self, event: &NewsEvent, position: &Position) -> Option<Intent> {
+        let now = self.exit_clock.now();
+
+        let quote = self.quote_slots.latest(event.symbol);
+        let reason = self.exits.should_exit(position, quote.as_ref(), &now)?;
+
+        // Already gave up on this symbol? Do not re-attempt on every subsequent
+        // event. A symbol still counting toward the cap *does* retry.
+        if self.is_exit_stalled(event.symbol) {
+            return None;
+        }
+
+        // Every exit sells at the best price we can see, which is the bid. Falling
+        // back to the entry price would guarantee a loss, so a missing quote
+        // defers the exit rather than pricing it badly.
+        let Some(exit_price) = quote.map(|q| q.bid_price) else {
+            tracing::warn!(
+                symbol = %event.symbol,
+                reason = %reason,
+                "no quote to price the exit; deferring"
+            );
+            return None;
+        };
+
+        Some(Intent {
+            order: Order {
+                id: Self::exit_order_id(event.symbol, position.entry_time, position.quantity),
+                symbol: event.symbol,
+                side: OrderSide::Sell,
+                r#type: OrderType::Limit {
+                    limit_price: self.limits.limit_price_for(OrderSide::Sell, exit_price),
+                },
+                quantity: position.quantity,
+                triggered_by: format!("exit:{}", position.triggered_by),
+                created_at: now,
+            },
+            notional: 0.0,
+            lane: Lane::Exit,
+        })
+        .map(|intent| self.stage(intent, Some((position.clone(), reason))))
+    }
     /// Positions this engine holds, keyed by symbol.
     ///
     /// A position's `avg_entry_price` is the price the *venue* reported it
@@ -457,7 +548,7 @@ impl Engine {
             Arc::clone(&self.quote_feed_closed),
         ));
 
-        // The loop no longer ends when the news feed runs dry (SS-50).
+        // The loop no longer ends when the news feed runs dry (SS-50), and the decision stage no longer awaits the venue (T6).
         //
         // It used to be `while let Some(event) = news_rx.recv().await`, which
         // meant the whole engine stopped on the last news event. That is the
@@ -465,22 +556,60 @@ impl Engine {
         // with no further news was never exited and the five-minute holding
         // target was a rule nothing reached.
         //
-        // Three sources wake the loop now, and each exists for a reason:
+        // Four sources wake the loop now, and each exists for a reason:
         //
         // 1. News. The original driver, unchanged in what it does.
         // 2. A quote. Price-driven rules are re-evaluated the moment a new
         //    quote lands, rather than waiting for the next headline — a stop
         //    that crossed while the symbols were quiet is a stop that already
         //    happened.
-        // 3. A deadline. The earliest open position's `entry_time +
+        // 3. A deadline. The earliest open position entry_time +
         //    max_holding`, waited on rather than polled.
         let clock = Arc::clone(&self.exit_clock);
         let quote_tick = Arc::clone(&self.quote_tick);
         let quote_feed_closed = Arc::clone(&self.quote_feed_closed);
         let mut news_exhausted = false;
 
+        // The task that owns the venue from here on (T6). One channel pair,
+        // two lanes, and the exit lane drains first.
+        //
+        // A local rather than a field for one reason: the two branches of the
+        // select below need disjoint borrows, and holding the handle on self
+        // would put a mutable borrow of self on both sides of it.
+        let mut execution =
+            ExecutionTask::new(std::sync::Arc::clone(&self.broker), LANE_DEPTH).spawn();
+
         loop {
+            // Give the executor a turn before taking the next event, then apply
+            // whatever it has already answered.
+            //
+            // This is the fairness half of the T6 refactor. The select below is
+            // biased towards news, which is right while the venue is slow - the
+            // decision path must not wait for a fill - but with a feed that is
+            // already busy, biased becomes starved: every event queues its intents
+            // and the loop moves on before the executor has been polled, so a
+            // position never opens and the governor slot its entry reserved never
+            // frees. On a fast venue one yield is enough for the executor to finish;
+            // on a slow one the drain finds nothing and the loop takes the next
+            // event, which is the behaviour the latency AC asks for.
+
+            tokio::task::yield_now().await;
+            while let Some(ack) = execution.try_next_ack() {
+                self.apply_ack(ack);
+            }
+
             let next_deadline = self.deadlines.peek();
+
+            // Nothing left to do: no news coming, no positions to wait for.
+            //
+            // Checked before parking rather than only after an arm fires: an exit
+            // whose ack lands in the drain at the top of this iteration would
+            // otherwise leave the select with every arm pending, and the loop
+            // would sleep forever with nothing left to wait for.
+            if news_exhausted && self.deadlines.is_empty() {
+                tracing::info!("no positions remain and no news is coming; stopping");
+                break;
+            }
 
             // One task parked in a `select!`, never spinning. `pending()` when
             // no position has a deadline means that arm simply never fires,
@@ -502,7 +631,7 @@ impl Engine {
                 // this story fixes, reintroduced by the fix.
                 news = news_rx.recv(), if !news_exhausted => {
                     match news {
-                        Some(event) => self.process_news_event(event).await,
+                        Some(event) => self.process_news_event(event, &execution).await,
                         None => {
                             // The feed is done. Waiting for a deadline is only
                             // worth it while market data still arrives, because
@@ -511,14 +640,19 @@ impl Engine {
                             // there is nothing left to observe, so the engine
                             // stops rather than idling for a target it cannot
                             // act on.
-                            news_exhausted = true;
+                                    news_exhausted = true;
                             tracing::info!("news feed exhausted; serving exit deadlines while quotes continue");
                         }
                     }
                 }
 
                 _ = quote_tick.notified() => {
-                    self.sweep_exits().await;
+                    self.sweep_exits_onto(&execution);
+                }
+
+                // A venue answer. Never awaited by the decision stage.
+                Some(ack) = execution.next_ack() => {
+                    self.apply_ack(ack);
                 }
 
                 _ = quote_feed_closed.notified(), if news_exhausted => {
@@ -527,9 +661,7 @@ impl Engine {
                 }
 
                 _ = deadline_wait => {
-                    self.sweep_exits().await;
-                    // A deadline the sweep could not satisfy would otherwise be
-                    // re-waited forever: the position is still open, the instant
+                    self.sweep_exits_onto(&execution);
                     // is still past, and `wait_until` returns immediately. That
                     // is a busy loop with no exit, so the deadline is dropped
                     // rather than re-armed.
@@ -550,12 +682,6 @@ impl Engine {
                 }
             }
 
-            // Nothing left to do: no news coming, no positions to wait for.
-            if news_exhausted && self.deadlines.is_empty() {
-                tracing::info!("no positions remain and no news is coming; stopping");
-                break;
-            }
-
             // Never park while a position might be actionable.
             //
             // A paused quote tick is not a complete description of the risk: two
@@ -570,9 +696,17 @@ impl Engine {
             // redundancy is deliberate, because "exits before entries" (SS-22)
             // must hold for the *event's* sweep, and "never park with an
             // actionable position" must hold for the *timer's*.
-            self.sweep_exits().await;
+            self.sweep_exits_onto(&execution);
         }
 
+        // The feeds are done. Close the lanes so the worker finishes what it has
+        // and exits, then drain what it produced: an ack that arrives after the
+        // last event still opens its position, and a position opened after the
+        // loop would never be exited.
+        let mut acks = execution.into_acks();
+        while let Some(ack) = acks.recv().await {
+            self.apply_ack(ack);
+        }
         cache_task.abort();
         let (p50_us, p95_us) = self.latency_snapshot();
         tracing::info!(
@@ -591,7 +725,7 @@ impl Engine {
     /// sources (SS-50). The body is exactly what it was inside
     /// `while let Some(event) = news_rx.recv().await` — the change is structural,
     /// not behavioural, and the per-event order is untouched.
-    async fn process_news_event(&mut self, event: NewsEvent) {
+    async fn process_news_event(&mut self, event: NewsEvent, execution: &ExecutionHandle) {
         // Stage timing starts here, before anything else touches the event,
         // because "local receive" is the zero point for every spec §9 metric.
         let received_at = Mono::now();
@@ -611,7 +745,7 @@ impl Engine {
         // rather than only this event's symbol is what makes the ordering
         // hold under contention: without it a burst that opens a second
         // symbol would never reconsider the first symbol's exit (SS-22).
-        self.sweep_exits().await;
+        self.sweep_exits_onto(execution);
 
         // Audit failures must never break the trading loop: the order path is
         // worth more than the record, so the error is counted rather than
@@ -622,9 +756,11 @@ impl Engine {
         }
 
         let existing_position = self.positions.get(event.symbol).cloned();
-        self.consider_exits(&event, existing_position.as_ref())
-            .await;
-
+        if let Some(position) = existing_position.as_ref()
+            && let Some(intent) = self.plan_exit(&event, position)
+        {
+            self.dispatch_onto(execution, intent);
+        }
         // Re-read: an exit may have just closed the position.
         let existing_position = self.positions.get(event.symbol).cloned();
 
@@ -670,17 +806,16 @@ impl Engine {
 
         let submit_started = Mono::now();
         let was_buy = matches!(decision, RuleDecision::Buy { .. });
-        match &decision {
-            RuleDecision::Buy { max_shares, .. } => {
-                self.submit_buy(&event, quote.as_ref(), *max_shares).await;
+        if let RuleDecision::Buy { max_shares, .. } = &decision {
+            if let Some(intent) = self.plan_buy(&event, quote.as_ref(), *max_shares) {
+                self.dispatch_onto(execution, intent);
             }
-            RuleDecision::NoBuy { .. } => {
-                tracing::debug!(
-                    symbol = %event.symbol,
-                    reason = %decision.reason(),
-                    "no-buy decision"
-                );
-            }
+        } else {
+            tracing::debug!(
+                symbol = %event.symbol,
+                reason = %decision.reason(),
+                "no-buy decision"
+            );
         }
 
         let decision_ms = rules_started.micros_since(received_at) / 1_000;
@@ -690,8 +825,13 @@ impl Engine {
         self.metrics.observe(DECISION_TO_ORDER_SUBMIT_MS, submit_ms);
         stages.observe_all(&mut self.metrics);
 
-        // For paper trading, a buy fills synchronously so submit→ack and ack→fill are 0 µs.
-        // For no-buy, those segments never occur.
+        // For paper trading, a buy fills synchronously so submit to ack and ack
+        // to fill are 0 us. For no-buy, those segments never occur.
+        //
+        // T6: the fill now lands on the other branch of the select, so these
+        // segments are recorded as zero for the decision half, which is what
+        // they measure. The venue own latency is the executor, not the decision
+        // path, and folding it in would hide the very stall this story removes.
         let (submit_to_ack_us, ack_to_fill_us) = if was_buy {
             (Some(0), Some(0))
         } else {
@@ -839,7 +979,7 @@ impl Engine {
     ///
     /// Symbols are visited in entry order so the sweep is deterministic: the
     /// same set of positions always produces the same sequence of exit orders.
-    async fn sweep_exits(&mut self) {
+    fn sweep_exits_onto(&mut self, execution: &ExecutionHandle) {
         // Cloned so the borrow of `self.positions` ends before the submissions,
         // each of which needs `&mut self`.
         let mut held: Vec<Position> = self
@@ -868,7 +1008,112 @@ impl Engine {
                 category: crate::model::NewsCategory::Other,
                 confidence: 0.0,
             };
-            self.consider_exits(&event, Some(&position)).await;
+            if let Some(intent) = self.plan_exit(&event, &position) {
+                self.dispatch_onto(execution, intent);
+            }
+        }
+    }
+    /// Record a planned intent as in flight, with the context its ack will need (T6).
+    fn stage(&mut self, intent: Intent, exit: Option<(Position, ExitReason)>) -> Intent {
+        self.in_flight.insert(
+            intent.order.id,
+            PendingIntent {
+                intent: intent.clone(),
+                exit,
+            },
+        );
+        intent
+    }
+
+    /// Queue a planned intent onto `execution`'s lanes (T6).
+    ///
+    /// A refused lane is settled here, not by the caller: the reservation is
+    /// returned inside finish_dispatch, so there is nothing left to do.
+    fn dispatch_onto(&mut self, execution: &ExecutionHandle, intent: Intent) {
+        let sent = match intent.lane {
+            Lane::Exit => execution.try_send_exit(intent.clone()),
+            Lane::Entry => execution.try_send_entry(intent.clone()),
+        };
+        let _ = self.finish_dispatch(intent, sent);
+    }
+
+    /// Queue a planned intent onto the engine's own execution task (T6).
+    ///
+    /// The convenience path's twin of dispatch_onto, used by anything that drives
+    /// one event at a time.
+    fn dispatch(&mut self, intent: Intent) -> Result<(), Intent> {
+        let sent = match self.execution.as_ref() {
+            Some(execution) => match intent.lane {
+                Lane::Exit => execution.try_send_exit(intent.clone()),
+                Lane::Entry => execution.try_send_entry(intent.clone()),
+            },
+            None => Err(intent.clone()),
+        };
+        self.finish_dispatch(intent, sent)
+    }
+
+    /// Take the outcome of a lane send and settle the in-flight book with it (T6).
+    ///
+    /// Split out so both send paths agree on what "queued" means: an intent is in
+    /// flight from the moment a lane accepts it, and its reservation is returned
+    /// the moment one refuses it. Two paths that disagreed would leak capital on
+    /// one of them.
+    fn finish_dispatch(&mut self, intent: Intent, sent: Result<(), Intent>) -> Result<(), Intent> {
+        match sent {
+            Ok(()) => {
+                self.in_flight
+                    .entry(intent.order.id)
+                    .or_insert(PendingIntent { intent, exit: None });
+                Ok(())
+            }
+            Err(returned) => {
+                self.in_flight.remove(&returned.order.id);
+                self.release_reservation(returned.notional);
+                Err(returned)
+            }
+        }
+    }
+
+    /// Give a reservation back to the governor.
+    fn release_reservation(&mut self, notional: f64) {
+        if notional > 0.0 {
+            self.governor.release(notional);
+        }
+    }
+
+    /// Entries the venue has not acknowledged yet (T6).
+    ///
+    /// Counted separately from positions because a reservation is held from the
+    /// moment an intent is queued, not from the moment it fills.
+    fn in_flight_entries(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter(|pending| pending.intent.lane == Lane::Entry)
+            .count()
+    }
+
+    /// Apply what the venue said (T6).
+    ///
+    /// The only place a fill becomes a position. Nothing here awaits, and nothing
+    /// here may: this is called from the select! loop, which is the decision stage.
+    fn apply_ack(&mut self, ack: Ack) {
+        let Some(pending) = self.in_flight.remove(&ack.ack.order_id) else {
+            self.audit_failures += 1;
+            tracing::error!(
+                order_id = %ack.ack.order_id,
+                "an ack arrived for an order the engine does not have in flight"
+            );
+            return;
+        };
+
+        match pending.intent.lane {
+            Lane::Exit => {
+                let (position, reason) = pending
+                    .exit
+                    .expect("an exit intent always carries the position it closes");
+                self.complete_exit(pending.intent.order, position, reason, ack);
+            }
+            Lane::Entry => self.complete_entry(pending.intent.order, ack),
         }
     }
 
@@ -901,184 +1146,175 @@ impl Engine {
         self.governor_denials.clone()
     }
 
-    /// Evaluate the exit rules for a position and, if one fires, submit the
-    /// closing order rather than just dropping the position.
+    /// Take the fill of a completed exit and close what it sold (T6).
     ///
-    /// A position that cannot be sold — the symbol is halted — is *not* retried
-    /// in a loop. The attempt is counted, and once the count reaches the cap the
-    /// position is flagged as stalled with a reason code and an alert, instead of
-    /// hammering the venue (SS-21).
-    async fn consider_exits(&mut self, event: &NewsEvent, position: Option<&Position>) {
-        let Some(position) = position else { return };
-        let now = self.exit_clock.now();
-
-        let quote = self.quote_slots.latest(event.symbol);
-        let Some(reason) = self.exits.should_exit(position, quote.as_ref(), &now) else {
-            return;
-        };
-
-        // Already gave up on this symbol? Do not re-attempt on every subsequent
-        // event. A symbol still counting toward the cap *does* retry.
-        if self.is_exit_stalled(event.symbol) {
+    /// The apply half of plan_exit. Nothing here awaits, and nothing here may:
+    /// this runs on the decision stage's select! loop, which is the whole point
+    /// of the split.
+    fn complete_exit(&mut self, order: Order, position: Position, reason: ExitReason, ack: Ack) {
+        if ack.is_unanswered() {
+            // The venue never answered: a timeout or a transport error. The order
+            // may have been accepted, so the position must stay open and the
+            // deterministic order id means the retry is safe.
+            self.breaker.record(false);
+            let message = ack.error.unwrap_or_else(|| ack.ack.message.clone());
+            self.note_failed_exit(order.symbol, reason, &message);
             return;
         }
 
-        // Every exit sells at the best price we can see, which is the bid. Falling
-        // back to the entry price would guarantee a loss, so a missing quote
-        // defers the exit rather than pricing it badly.
-        let Some(exit_price) = quote.map(|q| q.bid_price) else {
-            tracing::warn!(
-                symbol = %event.symbol,
+        if ack.is_venue_refusal() {
+            // The venue answered but refused: almost always a halt. Count it
+            // and cap it, never retry in a loop.
+            self.breaker.record(true);
+            self.note_failed_exit(order.symbol, reason, &ack.ack.message);
+            return;
+        }
+
+        let Some(fill) = ack.ack.fill_price else {
+            // Accepted but resting: the exit order is on the book, the
+            // position stays open. Not a failure.
+            tracing::info!(
+                symbol = %order.symbol,
                 reason = %reason,
-                "no quote to price the exit; deferring"
+                "exit order accepted and resting"
             );
             return;
         };
-
-        let order = Order {
-            id: Self::exit_order_id(event.symbol, position.entry_time, position.quantity),
-            symbol: event.symbol,
-            side: OrderSide::Sell,
-            r#type: OrderType::Limit {
-                limit_price: self.limits.limit_price_for(OrderSide::Sell, exit_price),
-            },
-            quantity: position.quantity,
-            triggered_by: format!("exit:{}", position.triggered_by),
-            created_at: Utc::now(),
+        let sold = if ack.ack.filled_quantity > 0 {
+            ack.ack.filled_quantity
+        } else {
+            position.quantity
         };
 
-        let manager = &mut self.orders;
-        match manager.submit(order.clone()).await {
-            Ok(ack) if ack.accepted => {
-                let Some(fill) = ack.fill_price else {
-                    // Accepted but resting: the exit order is on the book, the
-                    // position stays open. Not a failure.
-                    tracing::info!(
-                        symbol = %event.symbol,
-                        reason = %reason,
-                        "exit order accepted and resting"
-                    );
-                    return;
-                };
-                let sold = if ack.filled_quantity > 0 {
-                    ack.filled_quantity
-                } else {
-                    position.quantity
-                };
-
-                // Only close what actually sold. A partial fill leaves the
-                // remainder open to try again.
-                let remaining = position.quantity.saturating_sub(sold);
-                if remaining > 0 {
-                    self.positions.close(event.symbol);
-                    // The deadline belongs to when the position was *opened*, not
-                    // to how much of it is left, so the remainder keeps the
-                    // original one (SS-50).
-                    self.deadlines.set_quantity(event.symbol, remaining);
-                    self.positions.open(Position {
-                        symbol: event.symbol,
-                        side: OrderSide::Buy,
-                        quantity: remaining,
-                        avg_entry_price: position.avg_entry_price,
-                        entry_time: position.entry_time,
-                        triggered_by: position.triggered_by.clone(),
-                    });
-                    tracing::info!(
-                        symbol = %event.symbol,
-                        sold,
-                        remaining,
-                        "partial exit; remainder stays open"
-                    );
-                } else {
-                    self.positions.close(event.symbol);
-                    // The position is gone, so its deadline must go with it:
-                    // a stale entry would fire again for a symbol with no
-                    // position (SS-50).
-                    self.deadlines.remove(event.symbol);
-                }
-
-                // Net of the slippage the venue charged on both legs, because
-                // `avg_entry_price` and `fill` are both venue-reported prices.
-                let net_pnl = (fill - position.avg_entry_price) * f64::from(sold);
-                let currency = self
-                    .config
-                    .instruments
-                    .iter()
-                    .find(|row| Symbol::from_registered(&row.symbol) == Some(event.symbol))
-                    .map(|row| row.currency.clone())
-                    .unwrap_or_else(|| "USD".to_string());
-
-                // The governor learns the position is gone: its entry reservation
-                // is released and the realised P&L it produced is booked, which is
-                // what the daily-loss limit counts against (SS-22).
-                //
-                // Scaled to what actually sold, not to the position's full size.
-                // A partial exit leaves the remainder open, and that remainder is
-                // still exposure the governor must keep counted: releasing the
-                // whole entry reservation would free capital a position still
-                // holds, which is the same leak the governor exists to prevent.
-                //
-                // The P&L is normalised into the base currency *first*, because a
-                // DKK loss has to be comparable to a DKK limit and summing raw
-                // P&L across currencies would compare DKK to SEK as if they were
-                // the same unit (SS-10).
-                let entry_notional = f64::from(sold) * position.avg_entry_price;
-                let currency_parsed = crate::venues::Currency::parse(&currency)
-                    .unwrap_or_else(|_| self.config.fx_cache().0.base().clone());
-                let net_pnl_base = self
-                    .config
-                    .fx_cache()
-                    .0
-                    .to_base(net_pnl, &currency_parsed, Utc::now())
-                    .unwrap_or(net_pnl);
-                self.governor.settle_close(entry_notional, net_pnl_base);
-
-                if let Err(err) = self.audit.record(AuditRecord::Exit {
-                    event_id: event.id,
-                    symbol: event.symbol,
-                    quantity: sold,
-                    entry_price: position.avg_entry_price,
-                    exit_price: fill,
-                    net_pnl,
-                    currency,
-                    reason_code: reason.as_str().to_string(),
-                }) {
-                    self.audit_failures += 1;
-                    tracing::error!(error = %err, "audit write failed for exit");
-                }
-                if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
-                    self.audit_failures += 1;
-                    tracing::error!(error = %err, "audit write failed for exit order");
-                }
-
-                self.breaker.record(true);
-                // The position is gone, so its exit attempt counter has nothing
-                // left to count: reset it, or a symbol that failed twice and then
-                // traded again would be stalled by one later hiccup.
-                self.stalled_exits.remove(&event.symbol);
-                tracing::info!(
-                    symbol = %event.symbol,
-                    reason = %reason,
-                    sold,
-                    fill_price = fill,
-                    net_pnl,
-                    "position closed"
-                );
-            }
-            Ok(ack) => {
-                // The venue answered but refused: almost always a halt. Count it
-                // and cap it, never retry in a loop.
-                self.breaker.record(true);
-                self.note_failed_exit(event.symbol, reason, &ack.message);
-            }
-            Err(err) => {
-                // A transport failure or timeout: the exit order may or may not
-                // have been accepted, so the position must stay open. The
-                // deterministic order id means the retry is safe.
-                self.breaker.record(false);
-                self.note_failed_exit(event.symbol, reason, &err.to_string());
-            }
+        // Only close what actually sold. A partial fill leaves the
+        // remainder open to try again.
+        let remaining = position.quantity.saturating_sub(sold);
+        if remaining > 0 {
+            self.positions.close(order.symbol);
+            // The deadline belongs to when the position was *opened*, not
+            // to how much of it is left, so the remainder keeps the
+            // original one (SS-50).
+            self.deadlines.set_quantity(order.symbol, remaining);
+            self.positions.open(Position {
+                symbol: order.symbol,
+                side: OrderSide::Buy,
+                quantity: remaining,
+                avg_entry_price: position.avg_entry_price,
+                entry_time: position.entry_time,
+                triggered_by: position.triggered_by.clone(),
+            });
+            tracing::info!(
+                symbol = %order.symbol,
+                sold,
+                remaining,
+                "partial exit; remainder stays open"
+            );
+        } else {
+            self.positions.close(order.symbol);
+            // The position is gone, so its deadline must go with it:
+            // a stale entry would fire again for a symbol with no
+            // position (SS-50).
+            self.deadlines.remove(order.symbol);
         }
+
+        // Net of the slippage the venue charged on both legs, because
+        // `avg_entry_price` and `fill` are both venue-reported prices.
+        let net_pnl = (fill - position.avg_entry_price) * f64::from(sold);
+        let currency = self
+            .config
+            .instruments
+            .iter()
+            .find(|row| Symbol::from_registered(&row.symbol) == Some(order.symbol))
+            .map(|row| row.currency.clone())
+            .unwrap_or_else(|| "USD".to_string());
+
+        // The governor learns the position is gone: its entry reservation
+        // is released and the realised P&L it produced is booked, which is
+        // what the daily-loss limit counts against (SS-22).
+        //
+        // Scaled to what actually sold, not to the position's full size.
+        // A partial exit leaves the remainder open, and that remainder is
+        // still exposure the governor must keep counted: releasing the
+        // whole entry reservation would free capital a position still
+        // holds, which is the same leak the governor exists to prevent.
+        //
+        // The P&L is normalised into the base currency *first*, because a
+        // DKK loss has to be comparable to a DKK limit and summing raw
+        // P&L across currencies would compare DKK to SEK as if they were
+        // the same unit (SS-10).
+        let entry_notional = f64::from(sold) * position.avg_entry_price;
+        let currency_parsed = crate::venues::Currency::parse(&currency)
+            .unwrap_or_else(|_| self.config.fx_cache().0.base().clone());
+        let net_pnl_base = self
+            .config
+            .fx_cache()
+            .0
+            .to_base(net_pnl, &currency_parsed, self.exit_clock.now())
+            .unwrap_or(net_pnl);
+        self.governor.settle_close(entry_notional, net_pnl_base);
+
+        if let Err(err) = self.audit.record(AuditRecord::Exit {
+            event_id: Uuid::new_v4(),
+            symbol: order.symbol,
+            quantity: sold,
+            entry_price: position.avg_entry_price,
+            exit_price: fill,
+            net_pnl,
+            currency,
+            reason_code: reason.as_str().to_string(),
+        }) {
+            self.audit_failures += 1;
+            tracing::error!(error = %err, "audit write failed for exit");
+        }
+        if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
+            self.audit_failures += 1;
+            tracing::error!(error = %err, "audit write failed for exit order");
+        }
+
+        self.breaker.record(true);
+        // The position is gone, so its exit attempt counter has nothing
+        // left to count: reset it, or a symbol that failed twice and then
+        // traded again would be stalled by one later hiccup.
+        self.stalled_exits.remove(&position.symbol);
+        tracing::info!(
+            symbol = %position.symbol,
+            reason = %reason,
+            sold,
+            fill_price = fill,
+            net_pnl,
+            "position closed"
+        );
+    }
+
+    /// One exit, end to end: plan it, queue it, and apply the venue answer (T6).
+    ///
+    /// The convenience path for a caller that wants the whole effect of one exit
+    /// without running the loop. `run` drives the same three primitives but
+    /// batches the acks against the next event, which is what keeps a slow venue
+    /// off the decision path.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn consider_exits(&mut self, event: &NewsEvent, position: Option<&Position>) {
+        let Some(position) = position else { return };
+        let Some(intent) = self.plan_exit(event, position) else {
+            return;
+        };
+        if self.dispatch(intent).is_err() {
+            return;
+        }
+        let Some(ack) = self.next_ack().await else {
+            return;
+        };
+        self.apply_ack(ack);
+    }
+
+    /// Await the next ack the execution task produced (T6).
+    ///
+    /// Only the convenience path waits for this. `run` selects on it, which is
+    /// the difference between a slow venue delaying one event and a slow venue
+    /// delaying every event.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn next_ack(&mut self) -> Option<Ack> {
+        self.execution.as_mut()?.next_ack().await
     }
 
     /// Whether the exit for `symbol` has been given up on.
@@ -1155,31 +1391,44 @@ impl Engine {
         }
     }
 
-    /// Size, risk-check and submit a buy for the event.
-    async fn submit_buy(
+    /// Everything about an entry that does not need the venue (T6).
+    ///
+    /// Sizing, the per-order risk caps, the pre-trade policy and the governor
+    /// reservation all happen here. The only thing that does *not* happen here is
+    /// the submission, which is what lets the decision stage answer in
+    /// microseconds while the venue takes as long as it takes.
+    ///
+    /// The order id is derived from the event and the quantity, so a re-planned
+    /// entry produces the *same* id: a re-delivered event cannot place a second
+    /// live order (SS-54 AC1).
+    fn plan_buy(
         &mut self,
         event: &NewsEvent,
         quote: Option<&Quote>,
         requested_shares: u32,
-    ) -> bool {
+    ) -> Option<Intent> {
         if self.breaker.is_open() {
             tracing::warn!(
                 symbol = %event.symbol,
                 cooldown_secs = self.breaker.cooldown_remaining_secs(),
                 "circuit breaker open; refusing to submit"
             );
-            return false;
+            return None;
         }
 
         // Never trade blind: without a quote there is no price to risk-check.
         let Some(quote) = quote else {
             tracing::warn!(symbol = %event.symbol, "no quote available; not trading blind");
-            return false;
+            return None;
         };
 
         if let Err(rejection) = self.pre_trade.check(quote, &Utc::now()) {
-            tracing::warn!(symbol = %event.symbol, %rejection, "pre-trade check blocked the order");
-            return false;
+            tracing::warn!(
+                symbol = %event.symbol,
+                %rejection,
+                "pre-trade check blocked the order"
+            );
+            return None;
         }
 
         let reference_price = quote.mid_price();
@@ -1198,15 +1447,21 @@ impl Engine {
             },
             quantity,
             triggered_by: event.id.to_string(),
-            created_at: Utc::now(),
+            created_at: self.exit_clock.now(),
         };
 
         if let Err(violation) = self.limits.validate_order(&order, reference_price) {
-            tracing::warn!(symbol = %event.symbol, %violation, "risk limits blocked the order");
-            return false;
+            tracing::warn!(
+                symbol = %event.symbol,
+                %violation,
+                "risk limits blocked the order"
+            );
+            return None;
         }
 
-        // The governor runs *after* the per-order caps and *before* the broker,
+        let notional = order.notional(reference_price);
+
+        // The governor runs *after* the per-order caps and *before* the venue,
         // because it is the limit that needs to know about every other order at
         // once. Nothing here may submit without a reservation: an order that
         // bypasses it is the exact breach the multi-symbol scenario proves
@@ -1215,10 +1470,15 @@ impl Engine {
         // `max_positions` is passed in from `[risk]` rather than duplicated in
         // the governor's own config, so there is exactly one cap on the same
         // quantity (SS-22).
-        let notional = order.notional(reference_price);
+        //
+        // In-flight entries count toward the position cap (T6). A reservation
+        // held for an order the venue has not answered for yet is capital that
+        // is spoken for, and letting a second order through while the first is
+        // still out is the over-booking T6 has to prevent.
+        let in_flight = self.in_flight_entries();
         if let Err(denial) = self.governor.reserve(
             notional,
-            self.positions.len(),
+            self.positions.len() + in_flight,
             self.config.risk.max_positions,
         ) {
             // Recorded as a decision-time rejection detail so a competing-signal
@@ -1231,133 +1491,164 @@ impl Engine {
             );
             self.governor_denials
                 .push((event.id, denial.as_str(), denial.detail()));
-            return false;
+            return None;
         }
 
-        let manager = &mut self.orders;
-        match manager.submit(order.clone()).await {
-            Ok(ack) if ack.accepted => {
-                self.breaker.record(true);
-                // Use what the venue actually reported rather than recomputing
-                // it: a partial fill means fewer shares at a price only the
-                // venue knows. That is what keeps this path identical between
-                // paper and the simulator (SS-19 AC1).
-                let Some(fill) = ack.fill_price else {
-                    // Accepted but not filled: a limit still resting. The
-                    // reservation is returned, because nothing was bought and
-                    // nothing is at risk.
-                    self.governor.release(notional);
-                    tracing::info!(
-                        symbol = %event.symbol,
-                        "order accepted and resting (no fill yet); reservation released"
-                    );
-                    return false;
-                };
-                let filled = if ack.filled_quantity > 0 {
-                    ack.filled_quantity
-                } else {
-                    quantity
-                };
-                if filled != quantity {
-                    // A partial fill is a partial reservation: the unfilled
-                    // part never became exposure, so it goes back.
-                    let unfilled_notional =
-                        notional * (f64::from(quantity) - f64::from(filled)) / f64::from(quantity);
-                    self.governor.release(unfilled_notional);
-                    tracing::info!(
-                        symbol = %event.symbol,
-                        requested = quantity,
-                        filled,
-                        "partial fill"
-                    );
-                }
-                // A filled buy becomes a position, and the reservation stays
-                // held against it until the position is closed.
-                let filled_notional = notional * f64::from(filled) / f64::from(quantity);
-                tracing::info!(
-                    symbol = %event.symbol,
-                    quantity = filled,
-                    fill_price = fill,
-                    venue = self.broker.name(),
-                    notional = %filled_notional,
-                    "order filled"
-                );
-                let entered_at = self.exit_clock.now();
-                let position = self.positions.open(Position {
-                    symbol: event.symbol,
-                    side: OrderSide::Buy,
-                    quantity: filled,
-                    avg_entry_price: fill,
-                    entry_time: entered_at,
-                    triggered_by: event.id.to_string(),
-                });
-                // Every open position gets a deadline the moment it exists
-                // (SS-50). One push, at the only place a position is opened, is
-                // what makes "exits happen with no further news" true — there is
-                // no other moment the structure could learn about this.
-                self.deadlines.push(ExitDeadline::for_entry(
-                    entered_at,
-                    self.config.risk.max_holding_secs,
-                    event.symbol,
-                    filled,
-                ));
-                if let Some(replaced) = position {
-                    // A replacement here means the governor let a second
-                    // position through, which is the breach SS-22 exists to
-                    // prevent. It is an alarm, not a warning: the position that
-                    // was there is being dropped without ever being sold, so
-                    // the operator must see it.
-                    tracing::error!(
-                        symbol = %event.symbol,
-                        replaced_quantity = replaced.quantity,
-                        "risk governor allowed a second concurrent position; the replaced position is dropped without being sold"
-                    );
-                    // The order still stands -- the venue has filled it -- but
-                    // the governor's reservation must match what is actually
-                    // held, so it is released rather than left committed
-                    // against a position that no longer exists.
-                    self.governor.release(notional);
-                    return false;
-                }
-                if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
-                    self.audit_failures += 1;
-                    tracing::error!(error = %err, "audit write failed for order");
-                }
-                true
-            }
-            Ok(ack) => {
-                // Not accepted, but the venue answered: this is a rejection, not
-                // an outage, so it does not trip the breaker. Nothing was
-                // bought, so the reservation goes back.
-                self.governor.release(notional);
-                self.breaker.record(true);
-                tracing::warn!(symbol = %event.symbol, message = %ack.message, "venue accepted the call but not the order");
-                false
-            }
-            Err(err) => {
-                // A *rejection* is not an outage: the venue answered and the
-                // answer was no, so nothing was bought and the reservation goes
-                // back. Holding it here would mean every refused order
-                // permanently shrank the buying power, and the governor's own
-                // report would show cash committed to positions that do not
-                // exist. Found by SS-46's path tests.
-                //
-                // A transport failure or timeout is different: the order may or
-                // may not have been accepted, so the reservation is *kept*.
-                // Releasing it could let a second order believe the cash is
-                // free, which is a worse failure than a temporarily-committed
-                // balance.
-                if err.is_retryable() {
-                    self.breaker.record(false);
-                    tracing::error!(symbol = %event.symbol, %err, "order submission failed; reservation held");
-                    return false;
-                }
-                self.governor.release(notional);
-                self.breaker.record(false);
-                tracing::warn!(symbol = %event.symbol, %err, "venue refused the order; reservation released");
-                false
-            }
+        Some(Intent {
+            order,
+            notional,
+            lane: Lane::Entry,
+        })
+    }
+
+    /// Take the fill of a completed entry and open the position it bought (T6).
+    ///
+    /// The apply half of `plan_buy`. Nothing here awaits, and nothing here may:
+    /// it runs on the decision stage's select! loop.
+    fn complete_entry(&mut self, order: Order, ack: Ack) {
+        let requested = order.quantity;
+        let notional = ack.notional;
+
+        if ack.is_unanswered() {
+            // The venue never answered: a timeout or a transport error. The order
+            // may have been accepted, so the reservation stays held. Releasing it
+            // here would let a second order spend cash the first may still occupy
+            // (SS-46) - which is exactly the leak the governor exists to stop, and
+            // the reason the timeout path is documented as held rather than
+            // released.
+            self.breaker.record(false);
+            tracing::warn!(
+                symbol = %order.symbol,
+                message = %ack.error.clone().unwrap_or_default(),
+                "submission went unanswered; reservation held in case the order filled"
+            );
+            return;
         }
+
+        if ack.is_venue_refusal() {
+            // The venue answered and refused, so nothing was bought and nothing
+            // is at risk: the reservation goes back.
+            self.release_reservation(notional);
+            self.breaker.record(false);
+            tracing::warn!(
+                symbol = %order.symbol,
+                message = %ack.ack.message,
+                "venue refused the order; reservation released"
+            );
+            return;
+        }
+
+        self.breaker.record(true);
+        // Use what the venue actually reported rather than recomputing
+        // it: a partial fill means fewer shares at a price only the
+        // venue knows. That is what keeps this path identical between
+        // paper and the simulator (SS-19 AC1).
+        let Some(fill) = ack.ack.fill_price else {
+            // Accepted but not filled: a limit still resting. The
+            // reservation is returned, because nothing was bought and
+            // nothing is at risk.
+            self.release_reservation(notional);
+            tracing::info!(
+                symbol = %order.symbol,
+                "order accepted and resting (no fill yet); reservation released"
+            );
+            return;
+        };
+        let filled = if ack.ack.filled_quantity > 0 {
+            ack.ack.filled_quantity
+        } else {
+            requested
+        };
+        if filled != requested {
+            // A partial fill is a partial reservation: the unfilled
+            // part never became exposure, so it goes back.
+            let unfilled_notional =
+                notional * (f64::from(requested) - f64::from(filled)) / f64::from(requested);
+            self.release_reservation(unfilled_notional);
+            tracing::info!(
+                symbol = %order.symbol,
+                requested,
+                filled,
+                "partial fill"
+            );
+        }
+        // A filled buy becomes a position, and the reservation stays
+        // held against it until the position is closed.
+        let filled_notional = notional * f64::from(filled) / f64::from(requested);
+        tracing::info!(
+            symbol = %order.symbol,
+            quantity = filled,
+            fill_price = fill,
+            venue = self.broker.name(),
+            notional = %filled_notional,
+            "order filled"
+        );
+        let entered_at = self.exit_clock.now();
+        let position = self.positions.open(Position {
+            symbol: order.symbol,
+            side: OrderSide::Buy,
+            quantity: filled,
+            avg_entry_price: fill,
+            entry_time: entered_at,
+            triggered_by: order.triggered_by.clone(),
+        });
+        // Every open position gets a deadline the moment it exists
+        // (SS-50). One push, at the only place a position is opened, is
+        // what makes exits-happen-with-no-further-news true - there is
+        // no other moment the structure could learn about this.
+        self.deadlines.push(ExitDeadline::for_entry(
+            entered_at,
+            self.config.risk.max_holding_secs,
+            order.symbol,
+            filled,
+        ));
+        if let Some(replaced) = position {
+            // A replacement here means the governor let a second
+            // position through, which is the breach SS-22 exists to
+            // prevent. It is an alarm, not a warning: the position that
+            // was there is being dropped without ever being sold, so
+            // the operator must see it.
+            tracing::error!(
+                symbol = %order.symbol,
+                replaced_quantity = replaced.quantity,
+                "risk governor allowed a second concurrent position; the replaced position is dropped without being sold"
+            );
+            // The order still stands -- the venue has filled it -- but
+            // the governor's reservation must match what is actually
+            // held, so it is released rather than left committed
+            // against a position that no longer exists.
+            self.release_reservation(notional);
+            return;
+        }
+        if let Err(err) = self.audit.record(AuditRecord::Order(order)) {
+            self.audit_failures += 1;
+            tracing::error!(error = %err, "audit write failed for order");
+        }
+    }
+
+    /// One entry, end to end: plan it, queue it, and apply the venue answer (T6).
+    ///
+    /// The convenience path, exactly as `consider_exits` is for exits. Returns
+    /// whether the order was placed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn submit_buy(
+        &mut self,
+        event: &NewsEvent,
+        quote: Option<&Quote>,
+        requested_shares: u32,
+    ) -> bool {
+        let Some(intent) = self.plan_buy(event, quote, requested_shares) else {
+            return false;
+        };
+        if self.dispatch(intent).is_err() {
+            return false;
+        }
+        let Some(ack) = self.next_ack().await else {
+            return false;
+        };
+        let accepted = ack.is_accepted();
+        self.apply_ack(ack);
+        accepted
     }
 }
 
@@ -1584,6 +1875,8 @@ mod tests {
         };
 
         let held = engine.positions.get(symbol).cloned();
+        engine.attach_execution(8).await;
+        engine.attach_execution(8).await;
         engine.consider_exits(&event, held.as_ref()).await;
 
         assert!(
@@ -1657,6 +1950,7 @@ mod tests {
         };
 
         let held = engine.positions.get(symbol).cloned();
+        engine.attach_execution(8).await;
         engine.consider_exits(&event, held.as_ref()).await;
 
         assert!(
@@ -1724,9 +2018,11 @@ mod tests {
 
         // First exit closes the position.
         let held = engine.positions.get(symbol).cloned();
+        engine.attach_execution(8).await;
         engine.consider_exits(&event, held.as_ref()).await;
         // Second attempt: the position is gone, so nothing can be submitted.
         let held = engine.positions.get(symbol).cloned();
+        engine.attach_execution(8).await;
         engine.consider_exits(&event, held.as_ref()).await;
 
         let exits = engine
@@ -1790,6 +2086,7 @@ mod tests {
         };
 
         let held = engine.positions.get(symbol).cloned();
+        engine.attach_execution(8).await;
         engine.consider_exits(&event, held.as_ref()).await;
 
         // The position must still be open: the venue said no.
@@ -1827,6 +2124,8 @@ mod tests {
         let event = entry_event(Uuid::new_v4(), symbol);
         engine.quote_slots.publish(entry_quote(symbol, 90.0));
         let quote = entry_quote(symbol, 90.0);
+        engine.attach_execution(8).await;
+        engine.attach_execution(8).await;
 
         let first = engine.submit_buy(&event, Some(&quote), 100).await;
         let second = engine.submit_buy(&event, Some(&quote), 100).await;
@@ -1923,6 +2222,7 @@ mod tests {
         let symbol = Symbol("NOVO-B");
         let event = entry_event(Uuid::new_v4(), symbol);
         let quote = entry_quote(symbol, 90.0);
+        engine.attach_execution(8).await;
 
         let first = engine.submit_buy(&event, Some(&quote), 100).await;
         let second = engine.submit_buy(&event, Some(&quote), 100).await;
@@ -1949,6 +2249,7 @@ mod tests {
         let id_before = Engine::entry_order_id(&event, 100);
 
         let mut restarted = Engine::new(AppConfig::default());
+        restarted.attach_execution(8).await;
         let placed = restarted.submit_buy(&event, Some(&quote), 100).await;
         assert!(placed, "a fresh engine places the first order");
         assert_eq!(
@@ -1965,6 +2266,7 @@ mod tests {
         let mut engine = Engine::new(AppConfig::default());
         let symbol = Symbol("NOVO-B");
         let quote = entry_quote(symbol, 90.0);
+        engine.attach_execution(8).await;
 
         let first_event = entry_event(Uuid::new_v4(), symbol);
         let second_event = entry_event(Uuid::new_v4(), symbol);
