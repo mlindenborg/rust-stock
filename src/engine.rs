@@ -36,7 +36,10 @@ use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
 use crate::persistence::{AuditRecord, AuditWriter, InMemoryAuditWriter};
-use crate::positions::{ExitManager, ExitReason, PositionTracker};
+use crate::positions::{
+    ExitClock, ExitDeadline, ExitDeadlines, ExitManager, ExitReason, MonotonicExitClock,
+    PositionTracker,
+};
 use crate::risk::{CircuitBreaker, GovernorSnapshot, PreTradePolicy, RiskGovernor, RiskLimits};
 use crate::strategy::Evaluator;
 use crate::telemetry::metric_registry::{
@@ -123,11 +126,55 @@ pub struct Engine {
     /// survive past the log line: a burst that is refused must be visible in the
     /// session report, not only in stderr.
     governor_denials: Vec<(Uuid, &'static str, String)>,
+    /// Every open position's exit deadline (SS-50).
+    ///
+    /// A min-heap, so the loop can wait on the *nearest* deadline rather than
+    /// polling every position on every iteration. Without it a position with no
+    /// further news was never re-examined, and the five-minute holding target
+    /// was a rule nothing reached.
+    deadlines: ExitDeadlines,
+    /// The clock every exit decision and every deadline reads (SS-50).
+    ///
+    /// Not `Utc::now()`: a stepped host clock can move a deadline backwards past
+    /// one the engine has already waited on, or hold it back from one that has
+    /// arrived. The default is monotonic-derived; a test can inject a clock it
+    /// controls, which is what makes AC3 assertable.
+    exit_clock: Arc<dyn ExitClock>,
+    /// Fired whenever the quote feed publishes a new quote (SS-50).
+    ///
+    /// This is what makes price-driven exits *price-driven*. Before it, a
+    /// position was only re-examined when news arrived, so a quote that crossed
+    /// a stop or a target sat in the slot with nothing to act on it.
+    quote_tick: Arc<tokio::sync::Notify>,
+    /// Fired once, when the quote feed's channel closes (SS-50).
+    ///
+    /// The loop's stop condition needs to know that no more market data is
+    /// coming, because a deadline is only worth waiting for while a price still
+    /// exists to act on. The quote task owns this signal: the channel it drains
+    /// is the only thing that knows.
+    quote_feed_closed: Arc<tokio::sync::Notify>,
 }
 
 impl Engine {
+    /// Build an engine on the default exit clock.
+    ///
+    /// That clock is monotonic-derived (see `positions::exit_clock`), which is
+    /// what production wants: a stepped host clock must not be able to move a
+    /// holding deadline.
     #[must_use]
     pub fn new(config: AppConfig) -> Self {
+        Self::with_exit_clock(config, Arc::new(MonotonicExitClock::new()))
+    }
+
+    /// Build an engine on a caller-supplied exit clock.
+    ///
+    /// The seam that makes the exit path's clock a real dependency rather than
+    /// an internal detail: a test injects a `ManualExitClock`, advances it past
+    /// a holding deadline instantly, and asserts the exit fired. That assertion
+    /// is only meaningful because the engine has no other way to read time on
+    /// this path.
+    #[must_use]
+    pub fn with_exit_clock(config: AppConfig, exit_clock: Arc<dyn ExitClock>) -> Self {
         // Everything derived from the config is computed before `config` moves
         // into the struct, so there is exactly one owner of it.
         let instruments = InstrumentCache::new();
@@ -151,7 +198,17 @@ impl Engine {
         let limits = RiskLimits::from_config(&config.risk);
         let governor = RiskGovernor::new(config.risk_governor.clone());
         let pre_trade = PreTradePolicy::from_config(&config.pre_trade);
-        let exits = ExitManager::holding_time_only(config.risk.max_holding_secs);
+        // Price rules, when the owner has configured them. They default to off
+        // (see `RiskConfig`), so this changes nothing until they are set — but
+        // it is what makes a *quote* able to trigger an exit at all, which
+        // without it could only ever come from the holding deadline (SS-50).
+        let mut exits = ExitManager::holding_time_only(config.risk.max_holding_secs);
+        if let Some(stop) = config.risk.stop_loss_pct {
+            exits = exits.with_stop_loss_pct(stop);
+        }
+        if let Some(take) = config.risk.take_profit_pct {
+            exits = exits.with_take_profit_pct(take);
+        }
         let breaker = CircuitBreaker::new(
             config.circuit_breaker.failure_threshold,
             std::time::Duration::from_secs(config.circuit_breaker.cooldown_secs),
@@ -189,6 +246,10 @@ impl Engine {
             simulator,
             stalled_exits: HashMap::new(),
             governor_denials: Vec::new(),
+            deadlines: ExitDeadlines::new(),
+            exit_clock,
+            quote_tick: Arc::new(tokio::sync::Notify::new()),
+            quote_feed_closed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -389,122 +450,127 @@ impl Engine {
         // no intermediate channel, so a burst of quotes cannot queue up behind an
         // idle news loop and the feed is never back-pressured by it.
         let slots = Arc::clone(&self.quote_slots);
-        let cache_task: JoinHandle<()> = tokio::spawn(Self::quote_cache_task(quote_rx, slots));
+        let cache_task: JoinHandle<()> = tokio::spawn(Self::quote_cache_task(
+            quote_rx,
+            Arc::clone(&slots),
+            Arc::clone(&self.quote_tick),
+            Arc::clone(&self.quote_feed_closed),
+        ));
 
-        while let Some(event) = news_rx.recv().await {
-            // Stage timing starts here, before anything else touches the event,
-            // because "local receive" is the zero point for every spec §9 metric.
-            let received_at = Mono::now();
-            let mut stages = StageTimer::new(received_at);
+        // The loop no longer ends when the news feed runs dry (SS-50).
+        //
+        // It used to be `while let Some(event) = news_rx.recv().await`, which
+        // meant the whole engine stopped on the last news event. That is the
+        // P0-10 bug: exits were evaluated only when news arrived, so a position
+        // with no further news was never exited and the five-minute holding
+        // target was a rule nothing reached.
+        //
+        // Three sources wake the loop now, and each exists for a reason:
+        //
+        // 1. News. The original driver, unchanged in what it does.
+        // 2. A quote. Price-driven rules are re-evaluated the moment a new
+        //    quote lands, rather than waiting for the next headline — a stop
+        //    that crossed while the symbols were quiet is a stop that already
+        //    happened.
+        // 3. A deadline. The earliest open position's `entry_time +
+        //    max_holding`, waited on rather than polled.
+        let clock = Arc::clone(&self.exit_clock);
+        let quote_tick = Arc::clone(&self.quote_tick);
+        let quote_feed_closed = Arc::clone(&self.quote_feed_closed);
+        let mut news_exhausted = false;
 
-            // The spec budgets the cache lookup as its own stage. There is nothing to
-            // drain any more: the slot already holds the newest quote, published
-            // by the feed task the moment it arrived (SS-51).
-            stages.mark(Mono::now(), STAGE_CACHE_LOOKUP_MS);
+        loop {
+            let next_deadline = self.deadlines.peek();
 
-            // A new trading day rolls the governor's daily counters. Done here
-            // rather than on a timer so the reset happens on a real event and a
-            // test can cross the boundary deterministically (SS-22).
-            self.governor.roll_day(Utc::now());
+            // One task parked in a `select!`, never spinning. `pending()` when
+            // no position has a deadline means that arm simply never fires,
+            // rather than a busy loop over an empty heap.
+            let deadline_wait = async {
+                match next_deadline {
+                    Some(deadline) => clock.wait_until(deadline.at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
 
-            // Exits before entries, always. Sweeping *every* open position
-            // rather than only this event's symbol is what makes the ordering
-            // hold under contention: without it a burst that opens a second
-            // symbol would never reconsider the first symbol's exit (SS-22).
+            tokio::select! {
+                // The `if !news_exhausted` guard is load-bearing, not
+                // decoration. A closed mpsc channel answers `recv()` with
+                // `None` *immediately*, on every call, so without the guard
+                // this branch is permanently ready and `select!` takes it
+                // every time — busy-looping and starving the deadline timer,
+                // which is exactly the "exits never fire without news" bug
+                // this story fixes, reintroduced by the fix.
+                news = news_rx.recv(), if !news_exhausted => {
+                    match news {
+                        Some(event) => self.process_news_event(event).await,
+                        None => {
+                            // The feed is done. Waiting for a deadline is only
+                            // worth it while market data still arrives, because
+                            // a deadline's job is to re-examine a position
+                            // against a *current* price. With both feeds closed
+                            // there is nothing left to observe, so the engine
+                            // stops rather than idling for a target it cannot
+                            // act on.
+                            news_exhausted = true;
+                            tracing::info!("news feed exhausted; serving exit deadlines while quotes continue");
+                        }
+                    }
+                }
+
+                _ = quote_tick.notified() => {
+                    self.sweep_exits().await;
+                }
+
+                _ = quote_feed_closed.notified(), if news_exhausted => {
+                    tracing::info!("quote feed exhausted; stopping after news feed ended");
+                    break;
+                }
+
+                _ = deadline_wait => {
+                    self.sweep_exits().await;
+                    // A deadline the sweep could not satisfy would otherwise be
+                    // re-waited forever: the position is still open, the instant
+                    // is still past, and `wait_until` returns immediately. That
+                    // is a busy loop with no exit, so the deadline is dropped
+                    // rather than re-armed.
+                    //
+                    // Reaching this means the exit could not be submitted at all
+                    // — no quote to price it, or the venue refused it — which
+                    // `consider_exits` already logs and, past its retry cap,
+                    // records as a stalled exit. Dropping the deadline here is
+                    // what turns "tried and failed" from an infinite retry into a
+                    // visible flag.
+                    if self.deadlines.peek().is_some_and(|d| d.at <= self.exit_clock.now()) {
+                        tracing::error!(
+                            deadline = ?self.deadlines.peek().map(|d| d.at),
+                            "a position past its deadline could not be exited; dropping the deadline rather than retrying it forever"
+                        );
+                        self.deadlines.pop();
+                    }
+                }
+            }
+
+            // Nothing left to do: no news coming, no positions to wait for.
+            if news_exhausted && self.deadlines.is_empty() {
+                tracing::info!("no positions remain and no news is coming; stopping");
+                break;
+            }
+
+            // Never park while a position might be actionable.
+            //
+            // A paused quote tick is not a complete description of the risk: two
+            // quotes in one burst wake the loop once, and that wake can land
+            // before the position they concern even exists. The later quote then
+            // sits in its slot, past a stop, with nothing to act on it — and the
+            // engine would sleep until a deadline an hour away.
+            //
+            // Sweeping immediately before parking closes that window. It runs on
+            // every iteration, so the sweep at the top of `process_news_event`
+            // is the same check one step later on a news iteration; that
+            // redundancy is deliberate, because "exits before entries" (SS-22)
+            // must hold for the *event's* sweep, and "never park with an
+            // actionable position" must hold for the *timer's*.
             self.sweep_exits().await;
-
-            // Audit failures must never break the trading loop: the order path is
-            // worth more than the record, so the error is counted rather than
-            // propagated.
-            if let Err(err) = self.audit.record(AuditRecord::Event(event.clone())) {
-                self.audit_failures += 1;
-                tracing::error!(error = %err, "audit write failed for news event");
-            }
-
-            let existing_position = self.positions.get(event.symbol).cloned();
-            self.consider_exits(&event, existing_position.as_ref())
-                .await;
-
-            // Re-read: an exit may have just closed the position.
-            let existing_position = self.positions.get(event.symbol).cloned();
-
-            // Cheapest gate first (addendum §1.3): the universe allowlist. An
-            // excluded or unknown symbol is rejected before any quote lookup or
-            // rule work, and recorded as a NO-BUY decision with a stable reason
-            // code rather than silently dropped. It runs after `consider_exits`
-            // above so a position opened before the symbol was excluded can
-            // still be managed out.
-            let rejected = self
-                .universe
-                .lookup(event.symbol.as_str())
-                .rejection_reason();
-
-            let quote = if rejected.is_some() {
-                // A rejected symbol never reaches the evaluator, so its quote
-                // is not needed — do not clone it or warn about its absence.
-                None
-            } else {
-                let quote = self.quote_slots.latest(event.symbol);
-                if quote.is_none() {
-                    tracing::warn!(symbol = %event.symbol, "no cached quote available");
-                }
-                quote
-            };
-
-            let rules_started = Mono::now();
-            let decision = match rejected {
-                Some(reason) => RuleDecision::NoBuy {
-                    reason,
-                    config_version: self.config.config_version.clone(),
-                },
-                None => self
-                    .evaluator
-                    .evaluate(&event, quote.as_ref(), existing_position.as_ref()),
-            };
-            self.record_decision(&event, &decision);
-            // Parse+resolve, cache lookup and rules are not separately measurable
-            // inside `evaluate` yet; the three existing marks bound them, and
-            // splitting them further is the evaluator story's job.
-            stages.mark(rules_started, NEWS_EVENT_AGE_MS);
-            stages.mark(Mono::now(), STAGE_RULES_MS);
-
-            let submit_started = Mono::now();
-            let was_buy = matches!(decision, RuleDecision::Buy { .. });
-            match &decision {
-                RuleDecision::Buy { max_shares, .. } => {
-                    self.submit_buy(&event, quote.as_ref(), *max_shares).await;
-                }
-                RuleDecision::NoBuy { .. } => {
-                    tracing::debug!(
-                        symbol = %event.symbol,
-                        reason = %decision.reason(),
-                        "no-buy decision"
-                    );
-                }
-            }
-
-            let decision_ms = rules_started.micros_since(received_at) / 1_000;
-            let submit_ms = Mono::now().micros_since(submit_started) / 1_000;
-            self.metrics
-                .observe(NEWS_RECEIVE_TO_DECISION_MS, decision_ms);
-            self.metrics.observe(DECISION_TO_ORDER_SUBMIT_MS, submit_ms);
-            stages.observe_all(&mut self.metrics);
-
-            // For paper trading, a buy fills synchronously so submit→ack and ack→fill are 0 µs.
-            // For no-buy, those segments never occur.
-            let (submit_to_ack_us, ack_to_fill_us) = if was_buy {
-                (Some(0), Some(0))
-            } else {
-                (None, None)
-            };
-
-            self.latency.record(LatencySnapshot {
-                event_id: event.id,
-                feed_to_rules_us: Some(rules_started.micros_since(received_at)),
-                rules_to_submit_us: Some(Mono::now().micros_since(rules_started)),
-                submit_to_ack_us,
-                ack_to_fill_us,
-            });
         }
 
         cache_task.abort();
@@ -519,21 +585,160 @@ impl Engine {
         Ok(())
     }
 
+    /// Process one news event: audit, exits, gates, decision, submission.
+    ///
+    /// Extracted from the run loop when the loop became a `select!` over three
+    /// sources (SS-50). The body is exactly what it was inside
+    /// `while let Some(event) = news_rx.recv().await` — the change is structural,
+    /// not behavioural, and the per-event order is untouched.
+    async fn process_news_event(&mut self, event: NewsEvent) {
+        // Stage timing starts here, before anything else touches the event,
+        // because "local receive" is the zero point for every spec §9 metric.
+        let received_at = Mono::now();
+        let mut stages = StageTimer::new(received_at);
+
+        // The spec budgets the cache lookup as its own stage. There is nothing to
+        // drain any more: the slot already holds the newest quote, published
+        // by the feed task the moment it arrived (SS-51).
+        stages.mark(Mono::now(), STAGE_CACHE_LOOKUP_MS);
+
+        // A new trading day rolls the governor's daily counters. Done here
+        // rather than on a timer so the reset happens on a real event and a
+        // test can cross the boundary deterministically (SS-22).
+        self.governor.roll_day(Utc::now());
+
+        // Exits before entries, always. Sweeping *every* open position
+        // rather than only this event's symbol is what makes the ordering
+        // hold under contention: without it a burst that opens a second
+        // symbol would never reconsider the first symbol's exit (SS-22).
+        self.sweep_exits().await;
+
+        // Audit failures must never break the trading loop: the order path is
+        // worth more than the record, so the error is counted rather than
+        // propagated.
+        if let Err(err) = self.audit.record(AuditRecord::Event(event.clone())) {
+            self.audit_failures += 1;
+            tracing::error!(error = %err, "audit write failed for news event");
+        }
+
+        let existing_position = self.positions.get(event.symbol).cloned();
+        self.consider_exits(&event, existing_position.as_ref())
+            .await;
+
+        // Re-read: an exit may have just closed the position.
+        let existing_position = self.positions.get(event.symbol).cloned();
+
+        // Cheapest gate first (addendum §1.3): the universe allowlist. An
+        // excluded or unknown symbol is rejected before any quote lookup or
+        // rule work, and recorded as a NO-BUY decision with a stable reason
+        // code rather than silently dropped. It runs after `consider_exits`
+        // above so a position opened before the symbol was excluded can
+        // still be managed out.
+        let rejected = self
+            .universe
+            .lookup(event.symbol.as_str())
+            .rejection_reason();
+
+        let quote = if rejected.is_some() {
+            // A rejected symbol never reaches the evaluator, so its quote
+            // is not needed — do not clone it or warn about its absence.
+            None
+        } else {
+            let quote = self.quote_slots.latest(event.symbol);
+            if quote.is_none() {
+                tracing::warn!(symbol = %event.symbol, "no cached quote available");
+            }
+            quote
+        };
+
+        let rules_started = Mono::now();
+        let decision = match rejected {
+            Some(reason) => RuleDecision::NoBuy {
+                reason,
+                config_version: self.config.config_version.clone(),
+            },
+            None => self
+                .evaluator
+                .evaluate(&event, quote.as_ref(), existing_position.as_ref()),
+        };
+        self.record_decision(&event, &decision);
+        // Parse+resolve, cache lookup and rules are not separately measurable
+        // inside `evaluate` yet; the three existing marks bound them, and
+        // splitting them further is the evaluator story's job.
+        stages.mark(rules_started, NEWS_EVENT_AGE_MS);
+        stages.mark(Mono::now(), STAGE_RULES_MS);
+
+        let submit_started = Mono::now();
+        let was_buy = matches!(decision, RuleDecision::Buy { .. });
+        match &decision {
+            RuleDecision::Buy { max_shares, .. } => {
+                self.submit_buy(&event, quote.as_ref(), *max_shares).await;
+            }
+            RuleDecision::NoBuy { .. } => {
+                tracing::debug!(
+                    symbol = %event.symbol,
+                    reason = %decision.reason(),
+                    "no-buy decision"
+                );
+            }
+        }
+
+        let decision_ms = rules_started.micros_since(received_at) / 1_000;
+        let submit_ms = Mono::now().micros_since(submit_started) / 1_000;
+        self.metrics
+            .observe(NEWS_RECEIVE_TO_DECISION_MS, decision_ms);
+        self.metrics.observe(DECISION_TO_ORDER_SUBMIT_MS, submit_ms);
+        stages.observe_all(&mut self.metrics);
+
+        // For paper trading, a buy fills synchronously so submit→ack and ack→fill are 0 µs.
+        // For no-buy, those segments never occur.
+        let (submit_to_ack_us, ack_to_fill_us) = if was_buy {
+            (Some(0), Some(0))
+        } else {
+            (None, None)
+        };
+
+        self.latency.record(LatencySnapshot {
+            event_id: event.id,
+            feed_to_rules_us: Some(rules_started.micros_since(received_at)),
+            rules_to_submit_us: Some(Mono::now().micros_since(rules_started)),
+            submit_to_ack_us,
+            ack_to_fill_us,
+        });
+    }
+
     // ------------------------------------------------------------------
     // Internal steps
     // ------------------------------------------------------------------
 
-    /// Publish quotes from the feed into the engine's latest-value slots.
+    /// Publish quotes from the feed into the engine's latest-value slots, and wake
+    /// the loop so price-driven exits are re-evaluated.
     ///
     /// A separate task, never sharing `self`: the slots are the shared state,
     /// and neither this task nor the event loop ever holds the lock across an
     /// await. Overwriting is the point — an older quote has no value once a
     /// newer one exists (SS-51).
-    async fn quote_cache_task(mut rx: mpsc::Receiver<Quote>, slots: Arc<QuoteSlots>) {
+    ///
+    /// The notify is what makes a *quote* a trigger rather than just a value
+    /// (SS-50). `notify_one`, not `notify_waiters`: a quote that lands while the
+    /// loop is busy processing news must not be lost, and `Notify` stores a
+    /// single permit when nobody is waiting, so the loop wakes once afterwards
+    /// rather than once per missed quote.
+    async fn quote_cache_task(
+        mut rx: mpsc::Receiver<Quote>,
+        slots: Arc<QuoteSlots>,
+        tick: Arc<tokio::sync::Notify>,
+        closed: Arc<tokio::sync::Notify>,
+    ) {
         while let Some(quote) = rx.recv().await {
             tracing::debug!(symbol = %quote.symbol, "quote received from feed");
             slots.publish(quote);
+            tick.notify_one();
         }
+        // A stored permit, so a loop that was busy when the feed closed still
+        // learns about it rather than waiting for the next quote that never
+        // comes.
+        closed.notify_one();
     }
 
     /// Deterministic order id for closing a position.
@@ -705,7 +910,8 @@ impl Engine {
     /// hammering the venue (SS-21).
     async fn consider_exits(&mut self, event: &NewsEvent, position: Option<&Position>) {
         let Some(position) = position else { return };
-        let now = Utc::now();
+        let now = self.exit_clock.now();
+
         let quote = self.quote_slots.latest(event.symbol);
         let Some(reason) = self.exits.should_exit(position, quote.as_ref(), &now) else {
             return;
@@ -765,6 +971,10 @@ impl Engine {
                 let remaining = position.quantity.saturating_sub(sold);
                 if remaining > 0 {
                     self.positions.close(event.symbol);
+                    // The deadline belongs to when the position was *opened*, not
+                    // to how much of it is left, so the remainder keeps the
+                    // original one (SS-50).
+                    self.deadlines.set_quantity(event.symbol, remaining);
                     self.positions.open(Position {
                         symbol: event.symbol,
                         side: OrderSide::Buy,
@@ -781,6 +991,10 @@ impl Engine {
                     );
                 } else {
                     self.positions.close(event.symbol);
+                    // The position is gone, so its deadline must go with it:
+                    // a stale entry would fire again for a symbol with no
+                    // position (SS-50).
+                    self.deadlines.remove(event.symbol);
                 }
 
                 // Net of the slippage the venue charged on both legs, because
@@ -1068,14 +1282,25 @@ impl Engine {
                     notional = %filled_notional,
                     "order filled"
                 );
+                let entered_at = self.exit_clock.now();
                 let position = self.positions.open(Position {
                     symbol: event.symbol,
                     side: OrderSide::Buy,
                     quantity: filled,
                     avg_entry_price: fill,
-                    entry_time: Utc::now(),
+                    entry_time: entered_at,
                     triggered_by: event.id.to_string(),
                 });
+                // Every open position gets a deadline the moment it exists
+                // (SS-50). One push, at the only place a position is opened, is
+                // what makes "exits happen with no further news" true — there is
+                // no other moment the structure could learn about this.
+                self.deadlines.push(ExitDeadline::for_entry(
+                    entered_at,
+                    self.config.risk.max_holding_secs,
+                    event.symbol,
+                    filled,
+                ));
                 if let Some(replaced) = position {
                     // A replacement here means the governor let a second
                     // position through, which is the breach SS-22 exists to
@@ -1154,7 +1379,12 @@ mod tests {
         let (upstream_tx, upstream_rx) = mpsc::channel::<Quote>(16);
         let slots = Arc::new(QuoteSlots::new());
 
-        let task = tokio::spawn(Engine::quote_cache_task(upstream_rx, Arc::clone(&slots)));
+        let task = tokio::spawn(Engine::quote_cache_task(
+            upstream_rx,
+            Arc::clone(&slots),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
 
         // A burst of 100 quotes with no news. The channel is bounded at 16, so a
         // send blocks only until the task drains it - which it does immediately,

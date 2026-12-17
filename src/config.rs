@@ -138,6 +138,23 @@ pub struct RiskConfig {
     pub max_shares: u32,
     #[serde(default = "default_max_orders_per_minute")]
     pub max_orders_per_minute: u32,
+    /// Where a losing position is force-closed, as a percentage **below** the
+    /// entry price. `None` disables the rule.
+    ///
+    /// Default `None` is deliberate and is not an oversight: the governing
+    /// documents specify a maximum *holding* target and nothing about a stop
+    /// level, so inventing one would be inventing a policy the owner never set.
+    /// The rule itself already existed in `positions::ExitManager` with no way
+    /// to reach it — SS-50 wires it so a quote can trigger it, and leaves the
+    /// value to the owner. `labels/builder.rs`'s `stop_loss_bps` is a
+    /// *labelling* assumption, not a trading rule, and is not read here.
+    #[serde(default)]
+    pub stop_loss_pct: Option<f64>,
+    /// Where a winning position is force-closed, as a percentage **above** the
+    /// entry price. `None` disables the rule. Same reasoning as
+    /// [`RiskConfig::stop_loss_pct`].
+    #[serde(default)]
+    pub take_profit_pct: Option<f64>,
 }
 
 impl Default for RiskConfig {
@@ -149,6 +166,8 @@ impl Default for RiskConfig {
             max_limit_slippage_pct: 0.5,
             max_shares: 100,
             max_orders_per_minute: 10,
+            stop_loss_pct: None,
+            take_profit_pct: None,
         }
     }
 }
