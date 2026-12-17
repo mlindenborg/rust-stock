@@ -86,6 +86,14 @@ name = "capture_latency"
 path = "benches/capture_latency.rs"
 harness = false
 
+# SS-31 (L7): the inference-benchmark rig. Measures the harness floor and the
+# real prompt-assembly cost. A model row is added here once D8 picks one; the
+# rig itself does not change.
+[[bench]]
+name = "inference_matrix"
+path = "benches/inference_matrix.rs"
+harness = false
+
 # Gate the whole thing. `unused_crate_dependencies` is allow-by-default in rustc,
 # so an "allow" entry here changes nothing; these are set to deny so CI's
 # `clippy -D warnings` fails the build on a dependency nobody uses. This is the

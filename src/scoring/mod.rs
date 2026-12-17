@@ -15,6 +15,11 @@
 //! `&ScoreRequest` and a deadline and returns a `ScoreOutcome`, so a backend that
 //! cannot finish in time returns [`ScoreOutcome::Timeout`] instead of blocking.
 
+pub mod bench_matrix;
 pub mod contracts;
 
+pub use bench_matrix::{
+    BatchMode, BenchCell, BenchResult, Quantization, SCORER_P99_BUDGET_US, ServingStack, Tier,
+    render_table, run_cell,
+};
 pub use contracts::{Score, ScoreError, ScoreOutcome, ScoreRequest};
