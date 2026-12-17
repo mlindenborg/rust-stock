@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use super::broker::Broker;
+use super::broker::{Broker, BrokerError};
 use super::intent::{Ack, Intent};
 use super::order_manager::OrderManager;
 
@@ -85,10 +85,16 @@ impl ExecutionTask {
 
         match self.orders.submit(intent.order).await {
             Ok(ack) => Ack::accepted(ack, notional, lane),
-            Err(err) => Ack::failed(order_id, notional, lane, err.to_string()),
+            // A venue *refusal* is an answer: the venue looked at the order and
+            // said no, so nothing was bought and the reservation is safe to
+            // release. Mapping it onto the unanswered path would hold cash for an
+            // order the venue explicitly declined.
+            Err(BrokerError::Rejected(message)) => Ack::refused(order_id, notional, lane, message),
+            // Everything else means the venue never answered: the order may or
+            // may not exist, so the reservation must stay held (SS-46).
+            Err(err) => Ack::unanswered(order_id, notional, lane, err.to_string()),
         }
     }
-
     /// The task's loop: drain the exit lane first, on every pass.
     ///
     /// `try_recv` on the exit lane before the `select!` is what implements the
@@ -186,6 +192,26 @@ impl ExecutionHandle {
     /// The next ack the venue produced.
     pub async fn next_ack(&mut self) -> Option<Ack> {
         self.acks.recv().await
+    }
+
+    /// Take the ack stream out, closing both lanes behind it.
+    ///
+    /// Callers do this when the decision stage is finished: dropping the live
+    /// end closes the lanes, the worker drains what it holds and exits, and the
+    /// ack channel it owned closes behind it. That is what makes a shutdown
+    /// terminate without a timeout - and a shutdown that needs a timeout is a
+    /// shutdown that will one day hang.
+    ///
+    /// The decision loop calls this before taking its next event: an ack that
+    /// lands late is a position that opens late and a governor slot that frees
+    /// late, and a loop that only drains acks when it has nothing better to do
+    /// starves them for exactly as long as the news feed is busy.
+    pub fn try_next_ack(&mut self) -> Option<Ack> {
+        self.acks.try_recv().ok()
+    }
+    #[must_use]
+    pub fn into_acks(mut self) -> mpsc::Receiver<Ack> {
+        std::mem::replace(&mut self.acks, mpsc::channel::<Ack>(1).1)
     }
 }
 
