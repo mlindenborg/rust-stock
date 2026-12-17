@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use rust_news_trading_poc::briefing::{
     BriefingProvenance, BriefingStore, BriefingText, BriefingView, FixtureHistory, HistorySource,
@@ -24,9 +25,12 @@ use rust_news_trading_poc::briefing::{
 use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
 use rust_news_trading_poc::model::instrument::InstrumentId;
+use rust_news_trading_poc::publish::{EngineEvent, EventPublisher};
+use rust_news_trading_poc::telemetry::metric_registry::MetricRegistry;
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
-use rust_news_trading_poc::telemetry::server::MetricsServerConfig;
+use rust_news_trading_poc::telemetry::server::{MetricsServerConfig, ViewHandle};
 use rust_news_trading_poc::venues::VenueMic;
+use rust_news_trading_poc::view::ViewState;
 use rust_news_trading_poc::{
     AppConfig, CliConfig, DeterministicQuoteFeed, Engine, FixtureNewsFeed, HttpPollFeed,
     HttpQuoteFeed, MarketDataFeed, MarketDataOptions, NewsFeed, NewsFeedOptions, VERSION,
@@ -64,6 +68,12 @@ async fn main() -> Result<()> {
     // numbers into a registry, then serve that registry until interrupted.
     if let Some(addr) = cli.serve_metrics.as_deref() {
         return run_serve_metrics(config, addr, cli.serve_duration_secs).await;
+    }
+
+    // SS-39: `--serve-view` also implies `--sim`, and publishes the session's
+    // events through W1's channel so the page has something real to show.
+    if let Some(addr) = cli.serve_view.as_deref() {
+        return run_serve_view(config, addr, cli.serve_duration_secs).await;
     }
 
     if cli.sim {
@@ -248,8 +258,6 @@ fn parse_instrument_id(raw: &str) -> Option<InstrumentId> {
 /// after the run, not a live feed — the engine's own registry is private. That
 /// is recorded on the story and in the README rather than implied.
 async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) -> Result<()> {
-    use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
-
     let bind: std::net::SocketAddr = addr
         .parse()
         .with_context(|| format!("--serve-metrics {addr} is not a HOST:PORT address"))?;
@@ -264,18 +272,7 @@ async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) ->
 
     tracing::info!(%bind, "running demo session before serving metrics");
 
-    let (report, outcome) = run_scenario(config, &default_scenario()).await;
-    match outcome {
-        Ok(()) => {}
-        // Report what was decided, then stop: serving metrics for a session that
-        // failed would present a broken run as a healthy one.
-        Err(err) => {
-            print!("{}", render(&report));
-            return Err(err).context("demo session failed before metrics could be served");
-        }
-    }
-
-    let registry = report.to_metric_registry();
+    let (report, registry) = run_demo_session(config).await?;
     tracing::info!(
         decisions = report.decisions.len(),
         orders = report.orders.len(),
@@ -283,16 +280,149 @@ async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) ->
         "demo session complete; serving its metrics"
     );
 
-    let shared = Arc::new(std::sync::RwLock::new(registry));
+    serve_until_shutdown(
+        server_config,
+        Arc::new(std::sync::RwLock::new(registry)),
+        None,
+        bind,
+        duration_secs,
+        "metrics",
+    )
+    .await
+}
+
+/// Run a demo session, then serve the read-only live view for a while (SS-39).
+///
+/// The session's rows are published through W1's bounded channel before the
+/// server starts, so a tab that connects sees a real session rather than an
+/// empty stream. Where the session report carries no id — which is everywhere,
+/// because `SessionReport` keeps none — the published row carries
+/// `Uuid::nil()`, the same "no id available" convention the capture layer
+/// already uses. A page that invented ids would imply a correlation with the
+/// audit trail that does not exist.
+///
+/// What this does **not** do is make the stream live: the engine publishes
+/// nothing until T6 decouples decision from execution (README D13). The page
+/// says so, and the stream then carries only what this run produced.
+async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Result<()> {
+    let bind: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("--serve-view {addr} is not a HOST:PORT address"))?;
+
+    let server_config = MetricsServerConfig {
+        bind,
+        ..Default::default()
+    };
+    server_config.validate().context("live view bind refused")?;
+
+    tracing::info!(%bind, "running demo session before serving the live view");
+
+    let (report, registry) = run_demo_session(config).await?;
+
+    let publisher = EventPublisher::new();
+    for line in &report.decisions {
+        publisher.publish(EngineEvent::decision(
+            &line.symbol.to_string(),
+            Uuid::nil(),
+            &line.reason_code,
+            &line.detail,
+            line.signal_buy,
+            None,
+        ));
+    }
+    for line in &report.orders {
+        publisher.publish(EngineEvent::order(
+            &line.symbol.to_string(),
+            None,
+            Uuid::nil(),
+            &line.side.to_string(),
+            line.quantity,
+        ));
+    }
+    for line in &report.closed_positions {
+        publisher.publish(EngineEvent::fill(
+            &line.symbol.to_string(),
+            None,
+            Uuid::nil(),
+            line.exit_price,
+            line.net_pnl,
+            &line.currency,
+        ));
+    }
+    // The page's drop figure is deliberately **zero**, not the publisher's
+    // counter. Those five rows were seeded into the ring before any tab existed,
+    // so nothing was overwritten on a reader's behalf — the counter counts them
+    // because it cannot yet tell a pre-subscriber seed from a slow reader.
+    // Reporting 5 would blame a tab that was never connected. The number starts
+    // meaning "a tab lost events" once T6 makes the stream live.
+    let view_state = ViewState::from_session_report(&report, 0);
+    tracing::info!(
+        decisions = report.decisions.len(),
+        orders = report.orders.len(),
+        open_positions = report.positions.len(),
+        "demo session complete; serving the live view"
+    );
+
+    serve_until_shutdown(
+        server_config,
+        Arc::new(std::sync::RwLock::new(registry)),
+        Some(ViewHandle {
+            state: Arc::new(view_state),
+            publisher,
+        }),
+        bind,
+        duration_secs,
+        "live view",
+    )
+    .await
+}
+
+/// Run the seeded demo scenario and fold its numbers into a registry.
+///
+/// Shared by `--serve-metrics` (SS-38) and `--serve-view` (SS-39), because both
+/// serve a session that already ran and both fail the same way: a session that
+/// errored must not be served as though it were healthy.
+async fn run_demo_session(
+    config: AppConfig,
+) -> Result<(rust_news_trading_poc::sim::SessionReport, MetricRegistry)> {
+    use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
+
+    let (report, outcome) = run_scenario(config, &default_scenario()).await;
+    match outcome {
+        Ok(()) => {}
+        // Report what was decided, then stop: serving a session that failed
+        // would present a broken run as a healthy one.
+        Err(err) => {
+            print!("{}", render(&report));
+            return Err(err).context("demo session failed before it could be served");
+        }
+    }
+
+    Ok((report.clone(), report.to_metric_registry()))
+}
+
+/// Serve until interrupted, for either a fixed window or until Ctrl-C.
+///
+/// The duration and shutdown handling was identical in both serve paths, so it
+/// is one function; duplicating a Ctrl-C dance is how the two drift apart.
+async fn serve_until_shutdown(
+    server_config: MetricsServerConfig,
+    registry: Arc<std::sync::RwLock<MetricRegistry>>,
+    view: Option<ViewHandle>,
+    bind: std::net::SocketAddr,
+    duration_secs: u64,
+    label: &str,
+) -> Result<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
     let serving = tokio::spawn(rust_news_trading_poc::telemetry::server::serve(
         server_config,
-        Arc::clone(&shared),
+        registry,
+        view,
         shutdown_rx,
     ));
 
-    println!("serving metrics on http://{bind}/metrics (Ctrl-C to stop)");
+    println!("serving {label} on http://{bind}/ (Ctrl-C to stop)");
 
     if duration_secs == 0 {
         let _ = tokio::signal::ctrl_c().await;
@@ -303,8 +433,8 @@ async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) ->
     let _ = shutdown_tx.send(());
     serving
         .await
-        .context("metrics server task ended unexpectedly")?
-        .context("metrics server failed")?;
+        .context("server task ended unexpectedly")?
+        .context("server failed")?;
 
     Ok(())
 }
