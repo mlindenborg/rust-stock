@@ -26,6 +26,7 @@
 //! | [`scoring`] | Score request/outcome contract across the scoring seam (SS-26) |
 //! | [`strategy`] | Symbol resolution, event qualification, deterministic evaluation |
 //! | [`risk`] | Hard sizing limits, pre-trade market checks, circuit breaker |
+//! | [`ops`] | IB Gateway maintenance window: stops new positions around the daily restart (SS-61) |
 //! | [`execution`] | Broker and provider-adapter seams, order tracking, idempotency |
 //! | [`positions`] | Position tracking and the exit policy |
 //! | [`persistence`] | Audit schema and the off-critical-path writer |
@@ -48,6 +49,9 @@ pub mod feeds;
 /// FX conversion into the base currency, with rate staleness (SS-10).
 pub mod fx;
 pub mod model;
+/// The IB Gateway maintenance window: stops new positions around the daily
+/// restart (SS-61).
+pub mod ops;
 pub mod persistence;
 pub mod positions;
 pub mod risk;

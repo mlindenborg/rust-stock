@@ -1,0 +1,47 @@
+# SS-61 / SS-60: IB Gateway (headless TWS API) under IBC.
+#
+# IBC is a third-party wrapper, not an IBKR product, and its own user guide is
+# the authority on how to configure it. This unit exists so the engine has a
+# stable thing to connect to; it is intentionally thin.
+#
+# Two facts drive its shape:
+#   - The connection must be a plain TCP socket on 127.0.0.1, not `localhost`
+#     (a resolved name adds a DNS lookup to a path that must not have one).
+#   - A restart is expected once a day. The engine's maintenance window
+#     (config/strategy.toml, [maintenance]) is what makes that restart safe.
+#
+# Secrets are NOT in this file. They come from IBC's own config on the host.
+
+[Unit]
+Description=IB Gateway (headless TWS API) via IBC
+Documentation=https://github.com/IbcAlpha/IBC/blob/master/userguide.md
+# The engine waits for the gateway; the gateway does not wait for the engine.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# IBC is invoked here rather than `gateway` directly, because IBC is what
+# handles the daily restart and the weekly unattended login. Adjust the
+# ExecStart to match how IBC is installed on this host.
+ExecStart=/usr/local/bin/ibc/ibcstart.sh
+WorkingDirectory=/usr/local/bin/ibc
+Restart=on-failure
+RestartSec=30
+# A gateway that crashes repeatedly must not be restarted forever.
+StartLimitBurst=5
+StartLimitIntervalSec=300
+# No syslog noise from a service whose whole job is to answer on a socket.
+StandardOutput=journal
+StandardError=journal
+
+# Least privilege: the service only needs to listen on a local port and write
+# its own log directory. It does not need the engine's data directory.
+DynamicUser=no
+User=ibc
+Group=ibc
+
+# The host must never suspend: a sleeping machine drops the API connection.
+# Verify with `systemctl status sleep.target` (see docs/ib-gateway-operations.md).
+[Install]
+WantedBy=multi-user.target

@@ -161,6 +161,94 @@ impl Default for PreTradeConfig {
     }
 }
 
+/// The IB Gateway maintenance window, from `config/strategy.toml`'s
+/// `[maintenance]` (SS-61).
+///
+/// IB Gateway restarts daily and asks for a fresh two-factor login about once a
+/// week. Orders in flight across a restart are lost, and an order submitted into
+/// a gateway that is re-authenticating is refused rather than filled. So the
+/// engine stops opening new positions during the window and lets the runbook
+/// drive the restart.
+///
+/// The window is stated in **UTC wall-clock** and may cross midnight, so a
+/// 23:30–00:20 restart covers the quiet hours as one window rather than two.
+/// Seconds are parsed but not compared: a window is a wall-clock boundary, and
+/// second-level precision would be false confidence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MaintenanceConfig {
+    /// Whether the window is enforced at all.
+    ///
+    /// Default `false`: an unset value must never silently stop trading.
+    #[serde(default = "default_maintenance_enabled")]
+    pub enabled: bool,
+    /// Window start, `HH:MM` UTC.
+    #[serde(default = "default_maintenance_start")]
+    pub start_utc: String,
+    /// Window end, `HH:MM` UTC. Equal to `start_utc` means "never".
+    #[serde(default = "default_maintenance_end")]
+    pub end_utc: String,
+}
+
+fn default_maintenance_enabled() -> bool {
+    false
+}
+
+fn default_maintenance_start() -> String {
+    "23:30".into()
+}
+
+fn default_maintenance_end() -> String {
+    "00:20".into()
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_utc: default_maintenance_start(),
+            end_utc: default_maintenance_end(),
+        }
+    }
+}
+
+impl MaintenanceConfig {
+    /// Parse the `HH:MM` walls into minute-of-day values, in UTC.
+    ///
+    /// Returns `None` when the text is malformed — the caller refuses to trade
+    /// rather than guessing what the operator meant.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigValidationError::InvalidMaintenanceWindow`] when either bound is
+    /// not `HH:MM`.
+    pub fn to_minutes(&self) -> Result<(u32, u32), ConfigValidationError> {
+        let parse = |raw: &str| -> Option<u32> {
+            // Consume optional seconds, so "23:30" and "23:30:00" both parse. A
+            // fourth field ("23:30:00:00") is not a time and fails, rather
+            // than being silently interpreted as one.
+            let mut parts = raw.trim().split(':');
+            let hour = parts.next()?.parse::<u32>().ok()?;
+            let minute = parts.next()?.parse::<u32>().ok()?;
+            let seconds = parts.next();
+            if parts.next().is_some() {
+                return None;
+            }
+            // Seconds are dropped, but must still be a plausible number: a
+            // time carrying "xx" is not something to interpret charitably.
+            if let Some(secs) = seconds {
+                secs.parse::<u32>().ok()?;
+            }
+            (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+        };
+        let start = parse(&self.start_utc).ok_or_else(|| {
+            ConfigValidationError::InvalidMaintenanceWindow(self.start_utc.clone())
+        })?;
+        let end = parse(&self.end_utc)
+            .ok_or_else(|| ConfigValidationError::InvalidMaintenanceWindow(self.end_utc.clone()))?;
+        Ok((start, end))
+    }
+}
+
 /// Circuit-breaker settings, from `config/risk.toml`'s `[circuit_breaker]`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct CircuitBreakerConfig {
@@ -395,6 +483,10 @@ pub struct AppConfig {
     pub pre_trade: PreTradeConfig,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
+    /// IB Gateway maintenance window, from `config/strategy.toml`'s
+    /// `[maintenance]` (SS-61). Off by default.
+    #[serde(default)]
+    pub maintenance: MaintenanceConfig,
     #[serde(default)]
     pub latency_targets: LatencyTargets,
     #[serde(default)]
@@ -454,6 +546,7 @@ impl Default for AppConfig {
             risk: RiskConfig::default(),
             pre_trade: PreTradeConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
+            maintenance: MaintenanceConfig::default(),
             latency_targets: LatencyTargets::default(),
             news_keywords: vec![],
             instruments: crate::model::KNOWN_SYMBOLS
@@ -704,6 +797,13 @@ impl AppConfig {
         // that were never checked (SS-10).
         self.venue_registry()?;
 
+        // 7. The maintenance window must parse when it is enabled. A disabled
+        // window is not parsed, so an unparseable bound cannot stop trading
+        // while the feature is off (SS-61).
+        if self.maintenance.enabled {
+            self.maintenance.to_minutes()?;
+        }
+
         Ok(())
     }
 
@@ -851,6 +951,12 @@ pub enum ConfigValidationError {
     InvalidVenueProfile { mic: String, reason: String },
     #[error("duplicate instrument symbol '{symbol}' in universe (spec §10)")]
     DuplicateInstrument { symbol: String },
+    /// A maintenance-window bound is not `HH:MM` (SS-61).
+    ///
+    /// Refuses to trade rather than guessing which window the operator meant:
+    /// a misread bound could stop trading for the whole session.
+    #[error("maintenance window bound '{0}' is not HH:MM UTC (SS-61)")]
+    InvalidMaintenanceWindow(String),
     /// The universe could not be built (SS-8).
     #[error(transparent)]
     Universe(#[from] crate::universe::AllowlistError),

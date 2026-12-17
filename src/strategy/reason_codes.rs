@@ -25,6 +25,9 @@ pub enum ReasonCode {
     BrokerRejected,
     UnknownSymbol,
     InstrumentExcluded,
+    /// Inside the IB Gateway maintenance window; new positions are deferred
+    /// rather than refused (SS-61).
+    MaintenanceWindow,
 }
 
 impl ReasonCode {
@@ -47,6 +50,7 @@ impl ReasonCode {
             Self::BrokerRejected => "BROKER_REJECTED",
             Self::UnknownSymbol => "UNKNOWN_SYMBOL",
             Self::InstrumentExcluded => "INSTRUMENT_EXCLUDED",
+            Self::MaintenanceWindow => "MAINTENANCE_WINDOW",
         }
     }
 
@@ -97,6 +101,7 @@ mod tests {
             ReasonCode::BrokerRejected,
             ReasonCode::UnknownSymbol,
             ReasonCode::InstrumentExcluded,
+            ReasonCode::MaintenanceWindow,
         ] {
             assert_eq!(code.to_string(), code.as_str());
         }

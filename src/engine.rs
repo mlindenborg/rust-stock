@@ -35,10 +35,11 @@ use crate::execution::{Broker, OrderManager, PaperBroker, VirtualExchange};
 use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
+use crate::ops::MaintenanceWindow;
 use crate::persistence::{AuditRecord, AuditWriter, InMemoryAuditWriter};
 use crate::positions::{ExitManager, ExitReason, PositionTracker};
 use crate::risk::{CircuitBreaker, PreTradePolicy, RiskLimits};
-use crate::strategy::Evaluator;
+use crate::strategy::{Evaluator, ReasonCode};
 use crate::telemetry::metric_registry::{
     DECISION_TO_ORDER_SUBMIT_MS, MetricRegistry, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,
     STAGE_CACHE_LOOKUP_MS, STAGE_RULES_MS,
@@ -66,6 +67,9 @@ pub struct Engine {
     evaluator: Evaluator,
     limits: RiskLimits,
     pre_trade: PreTradePolicy,
+    /// Maintenance window (SS-61): stops new positions around the IB Gateway
+    /// restart. `never()` until config enables one.
+    maintenance: MaintenanceWindow,
     exits: ExitManager,
     breaker: CircuitBreaker,
     positions: PositionTracker,
@@ -118,6 +122,17 @@ impl Engine {
         let evaluator = Evaluator::new();
         let limits = RiskLimits::from_config(&config.risk);
         let pre_trade = PreTradePolicy::from_config(&config.pre_trade);
+        // A malformed bound is already refused by `validate`, so a parse failure
+        // here means the config skipped validation. Fail closed: an unusable
+        // window becomes one that blocks new positions at every minute, because
+        // "we do not know when it is safe to trade" must not mean "trade anyway".
+        let maintenance = match MaintenanceWindow::from_config(&config.maintenance) {
+            Ok(window) => window,
+            Err(err) => {
+                tracing::error!(error = %err, "maintenance window unusable; blocking new positions");
+                MaintenanceWindow::always()
+            }
+        };
         let exits = ExitManager::holding_time_only(config.risk.max_holding_secs);
         let breaker = CircuitBreaker::new(
             config.circuit_breaker.failure_threshold,
@@ -138,6 +153,7 @@ impl Engine {
             evaluator,
             limits,
             pre_trade,
+            maintenance,
             exits,
             breaker,
             positions: PositionTracker::new(),
@@ -278,6 +294,21 @@ impl Engine {
     #[must_use]
     pub fn audit_failures(&self) -> u64 {
         self.audit_failures
+    }
+
+    /// The maintenance window in force (SS-61).
+    ///
+    /// Readable so an operator (or the readiness view, W3) can answer "why is
+    /// no order being placed" without reading logs.
+    #[must_use]
+    pub const fn maintenance_window(&self) -> MaintenanceWindow {
+        self.maintenance
+    }
+
+    /// Whether new positions are currently blocked by the maintenance window.
+    #[must_use]
+    pub fn maintenance_window_active(&self) -> bool {
+        self.maintenance.blocks_new_positions(Utc::now())
     }
 
     /// Run the main event loop until the news channel closes.
@@ -730,6 +761,20 @@ impl Engine {
             return false;
         }
 
+        // Maintenance window (SS-61). Checked before anything expensive, and
+        // before the breaker: an open position must not be held across a
+        // gateway restart just because the breaker is closed. Exits are not
+        // routed through here, so this can never strand a position.
+        if self.maintenance.blocks_new_positions(Utc::now()) {
+            tracing::info!(
+                symbol = %event.symbol,
+                window = ?self.maintenance.bounds(),
+                reason = ReasonCode::MaintenanceWindow.as_str(),
+                "inside the maintenance window; not opening a new position"
+            );
+            return false;
+        }
+
         // Never trade blind: without a quote there is no price to risk-check.
         let Some(quote) = quote else {
             tracing::warn!(symbol = %event.symbol, "no quote available; not trading blind");
@@ -836,6 +881,204 @@ mod tests {
     use crate::execution::VirtualExchangeConfig;
     use crate::feeds::market_data::InMemoryQuoteProvider;
     use crate::model::{NewsCategory, Sentiment};
+    use crate::ops::MaintenanceWindow;
+
+    /// A maintenance window with fixed bounds, for engine tests.
+    fn window(start: &str, end: &str) -> MaintenanceWindow {
+        MaintenanceWindow::from_config(&crate::config::MaintenanceConfig {
+            enabled: true,
+            start_utc: start.into(),
+            end_utc: end.into(),
+        })
+        .expect("valid test bounds")
+    }
+
+    /// A config carrying an enabled maintenance window.
+    #[cfg(test)]
+    fn config_with_window(start: &str, end: &str) -> AppConfig {
+        AppConfig {
+            maintenance: crate::config::MaintenanceConfig {
+                enabled: true,
+                start_utc: start.into(),
+                end_utc: end.into(),
+            },
+            ..AppConfig::default()
+        }
+    }
+
+    /// SS-61: no new position is opened inside the maintenance window. The
+    /// engine refuses without touching the broker, so there is nothing to
+    /// cancel when the window closes.
+    #[tokio::test]
+    async fn the_maintenance_window_blocks_a_new_position() {
+        // 00:00..23:59 UTC: open at every minute of the day.
+        let config = config_with_window("00:00", "23:59");
+        let mut engine = Engine::new(config);
+        engine.maintenance = window("00:00", "23:59");
+
+        let symbol = Symbol("NOVO-B");
+        let quote = InMemoryQuoteProvider::mock_quote(symbol, 100.0);
+        // A quote the pre-trade gate would accept, so the maintenance window is
+        // the only thing that can refuse.
+        let mut good_quote = quote.clone();
+        good_quote.bid_price = 99.99;
+        good_quote.ask_price = 100.01;
+        good_quote.previous_close = Some(100.0);
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "NOVO-B beats earnings".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.9,
+            category: NewsCategory::Earnings,
+            confidence: 0.9,
+        };
+
+        let submitted = engine.submit_buy(&event, Some(&good_quote), 100).await;
+
+        assert!(!submitted, "no order may be placed inside the window");
+        assert!(
+            engine.audit().is_empty()
+                || !engine
+                    .audit()
+                    .records()
+                    .iter()
+                    .any(|r| matches!(r, AuditRecord::Order { .. })),
+            "refusing means nothing was submitted, not that something was submitted and cancelled"
+        );
+    }
+
+    /// SS-61: the window does not stop exits. Stranding an open position across
+    /// a gateway restart is the failure this story exists to avoid, and it is
+    /// why exits are routed separately from `submit_buy`.
+    #[tokio::test]
+    async fn the_maintenance_window_does_not_block_exits() {
+        let config = config_with_window("00:00", "23:59");
+        let mut engine = Engine::new(config);
+        engine.maintenance = window("00:00", "23:59");
+
+        let symbol = Symbol("NOVO-B");
+        engine.positions.open(Position {
+            symbol,
+            side: OrderSide::Buy,
+            quantity: 100,
+            avg_entry_price: 100.0,
+            entry_time: chrono::Utc::now() - chrono::Duration::seconds(400),
+            triggered_by: "entry-event".into(),
+        });
+        engine.quote_cache.insert(
+            symbol,
+            Quote {
+                symbol,
+                bid_price: 101.0,
+                ask_price: 101.05,
+                bid_size: 100,
+                ask_size: 100,
+                previous_close: Some(100.0),
+                timestamp: chrono::Utc::now(),
+            },
+        );
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "later news".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Neutral,
+            sentiment_score: 0.0,
+            category: NewsCategory::Other,
+            confidence: 0.5,
+        };
+
+        let held = engine.positions.get(symbol).cloned();
+        engine.consider_exits(&event, held.as_ref()).await;
+
+        assert!(
+            engine.positions.get(symbol).is_none(),
+            "the 5-minute deadline must not be extended by a maintenance window"
+        );
+    }
+
+    /// SS-61: outside the window the same order goes through, which is what
+    /// makes the first test above a statement about the window and not about
+    /// the order always failing for some other reason.
+    #[tokio::test]
+    async fn outside_the_window_the_order_is_placed() {
+        // A window that has already closed: 23:50..23:59, in the past at the
+        // wall-clock minute this test runs (CI runs at arbitrary times, so the
+        // window is sized to be closed at any hour except a 9-minute slice).
+        let config = config_with_window("23:50", "23:59");
+        let mut engine = Engine::new(config);
+        engine.maintenance = window("23:50", "23:59");
+
+        // Only assert when the current minute is genuinely outside the window,
+        // so the test is not time-bombed by CI's clock (the same class of bug
+        // SS-56 fixed).
+        if engine.maintenance_window_active() {
+            return;
+        }
+
+        let symbol = Symbol("NOVO-B");
+        let quote = InMemoryQuoteProvider::mock_quote(symbol, 100.0);
+        let mut good_quote = quote.clone();
+        good_quote.bid_price = 99.99;
+        good_quote.ask_price = 100.01;
+        good_quote.previous_close = Some(100.0);
+
+        let event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol,
+            published_at: chrono::Utc::now(),
+            source: "test".into(),
+            headline: "NOVO-B beats earnings".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.9,
+            category: NewsCategory::Earnings,
+            confidence: 0.9,
+        };
+
+        let submitted = engine.submit_buy(&event, Some(&good_quote), 100).await;
+
+        assert!(submitted, "an order outside the window must be placed");
+        assert_eq!(engine.open_positions(), 1, "and it must fill");
+    }
+
+    /// SS-61: an unusable window fails closed at the engine boundary. A config
+    /// that skipped validation must not silently trade through the restart.
+    #[test]
+    fn an_unusable_window_fails_closed_rather_than_trading_through_it() {
+        let mut config = AppConfig::default();
+        config.maintenance = crate::config::MaintenanceConfig {
+            enabled: true,
+            start_utc: "not a time".into(),
+            end_utc: "00:20".into(),
+        };
+
+        let engine = Engine::new(config);
+
+        assert_eq!(
+            engine.maintenance_window(),
+            MaintenanceWindow::always(),
+            "an unparseable window must block, not pass"
+        );
+        assert!(engine.maintenance_window_active());
+    }
+
+    /// SS-61: the default config ships the window off, so an existing config
+    /// file that knows nothing about `[maintenance]` behaves exactly as before.
+    #[test]
+    fn the_maintenance_window_is_off_by_default() {
+        let engine = Engine::new(AppConfig::default());
+        assert!(!engine.maintenance_window_active());
+        assert!(!engine.maintenance_window().is_enabled());
+    }
 
     #[tokio::test]
     async fn quote_cache_task_forwards_until_the_feed_closes() {

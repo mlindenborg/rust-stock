@@ -166,6 +166,7 @@ rust-stock/
 | D4 | `Engine` is generic over nothing — it owns a `PaperBroker` | Later epics introduce the provider adapter; the seam (`execution::Broker`) already exists. |
 | D5 | `config/instruments.toml`'s `exchange` column is the venue column | SS-8 shipped it as the venue MIC before SS-10 landed. SS-10's identity is `(venue, ISIN)`, so the column now holds a MIC (`XCSE`) and a separate `venue` column would duplicate it. |
 | D6 | Venue session clocks use a fixed UTC offset, not an IANA time zone | This POC runs EU venues with one offset each, so DST transitions are not modelled. Every venue's session times are **placeholders** in `config/venues.toml` pending verification against the venue's published trading-hours spec, which ADR 001 did not record. Correct them before live use. |
+| D7 | `src/ops/maintenance.rs` is an extra root module | §11 names no ops module. The IB Gateway maintenance window is operational state, not market quality, so it does not belong in `risk::pre_trade`. TWS connection-message handling (1100/1101/1102) is deliberately **not** here yet — it belongs to SS-60, where it gets a real caller. |
 
 ## Dependencies
 

@@ -62,3 +62,19 @@ news_keywords = [
 max_spread_pct = 0.5             # skip if bid/ask spread exceeds this % of mid
 max_quote_age_ms = 500           # skip if the quote is staler than this
 min_fill_ratio = 0.8             # paper fills below this ratio are treated as rejects
+
+# IB Gateway maintenance window (SS-61).
+#
+# IB Gateway restarts daily and asks for a fresh two-factor login about once a
+# week. Inside this window the engine stops opening new positions, so the
+# gateway can be restarted with nothing in flight. Exits are NOT gated here: a
+# window must never strand an open position.
+#
+# Default off. When you turn it on, set the bounds around the restart time you
+# configure in deploy/gateway-restart.timer (see docs/ib-gateway-operations.md).
+# Times are HH:MM in UTC and may cross midnight, e.g. 23:30..00:20 reads as one
+# window covering 23:30-00:59 and 00:00-00:20.
+[maintenance]
+enabled = false
+start_utc = "23:30"              # window opens, inclusive
+end_utc = "00:20"                # window closes, exclusive
