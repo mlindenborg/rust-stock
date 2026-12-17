@@ -542,7 +542,7 @@ impl AuditWriter for SqliteAuditWriter {
 /// is parsed as scheme `sqlite`, **host** `C:`, path `\x\y.db`, which is not a
 /// file. An absolute path needs `sqlite:///C:/x/y.db`. This is why the tests
 /// failed with "unable to open database file" on a path that plainly existed.
-fn sqlite_url(configured: &str) -> String {
+pub(crate) fn sqlite_url(configured: &str) -> String {
     if configured == ":memory:" {
         return configured.to_string();
     }
