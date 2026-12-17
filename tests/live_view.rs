@@ -125,6 +125,9 @@ async fn a_new_event_reaches_the_tab_within_one_second() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher: publisher.clone(),
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -184,6 +187,9 @@ async fn every_streamed_decision_row_carries_a_reason_code() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher: publisher.clone(),
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -243,6 +249,9 @@ async fn an_unexplainable_decision_is_not_streamed() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher: publisher.clone(),
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -296,6 +305,9 @@ async fn the_page_is_served_with_all_its_sections() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher,
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -331,6 +343,9 @@ async fn a_write_attempt_is_refused_by_the_server() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher,
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -365,6 +380,9 @@ async fn the_existing_routes_survive_the_new_ones() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher,
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -425,6 +443,9 @@ async fn a_fill_event_is_streamed_with_its_pnl() {
     let view = ViewHandle {
         state: std::sync::Arc::new(state()),
         publisher: publisher.clone(),
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 

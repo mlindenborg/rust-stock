@@ -294,6 +294,8 @@ rust-stock/
 | D12 | `submit_buy` keeps its reservation on a transport failure | A timeout leaves it unknown whether the venue took the order, so releasing the capital could let a second order believe it is free. A temporarily-committed balance is the safer failure. |
 | D13 | The event publisher is not wired into the engine yet | SS-37 (W1) builds `src/publish/` — the bounded drop-oldest channel, the `EngineEvent` envelope and the drop counter — and SS-37's acceptance criteria are all about that machinery, so they are met and tested. But the ticket depends on T6 (decision decoupled from execution), which is unbuilt: the publish call belongs in the new execution task, not in `Engine::run` where it would be one more line in a loop that already owns too much. The engine therefore still publishes nothing. A reader attached today would see a drop counter and no events, which is the honest state: W2/W3 attach to this channel once T6 lands. |
 | D14 | The live view's stream is not live yet | SS-39 (W3) serves the page and its `/events` stream, and `--serve-view` seeds the stream with the demo session's rows so a human opening it sees a real session rather than an empty table. Those rows carry `Uuid::nil()` because `SessionReport` keeps no event ids — the page is not claiming a correlation with the audit trail that does not exist. The connection is genuinely live (an event published after the server starts reaches a connected tab within a second, which is AC1 and is tested over a socket), but the only source is the run that just finished: the engine publishes nothing until T6 lands (D13). Two further limits: the rows are published into the ring before any tab has subscribed, so the page's drop counter is fixed at zero rather than reporting five "drops" no reader ever experienced; and the event rows are rendered server-side from the session report, which marks positions to the bid but does not record an event's own provider timestamp, so provider → receive stays a labelled gap. |
+| D15 | The company page's events section has no headline, score or decision time | SS-68 renders every section the ticket asks for, and three of the six fields in the events section have no source on this path. `Engine::run`'s audit trail is not reachable from the page path (`run_serve_view` goes through `sim::run_scenario`, which does not return the engine), and `SessionReport`'s `DecisionLine` carries a reason code and detail and nothing else — no headline, no score, no per-event decision time. Rather than deriving a headline from the detail string, which is prose the evaluator wrote, the section says so explicitly. Reaching the audit trail from `--serve-view` means either changing `run_scenario`'s return type or re-implementing the scenario drive, and both are outside this story. |
+| D16 | The briefing store is not reachable from `--serve-view` either | The briefing section of the company page renders from pre-rendered HTML the caller supplies, because the only briefing store in the binary is built and consumed inside the same function that would have to hand it over. SS-68's page is therefore driven from the session report and the config, and its briefing section shows the explicit `NOT-AVAILABLE` state until a caller can pass a real briefing through. This is the same shape as D15 and is filed separately because it is a different missing path: the store exists, the wiring does not. |
 | D15 | No stop-loss or take-profit level is configured | SS-50 wired the price rules that `ExitManager` already had and nothing could reach, because a quote-driven trigger is one of its acceptance criteria. The *levels* are not set: the governing documents specify a maximum *holding* target and nothing about a stop or a target, so inventing one would be inventing a policy the owner never set. `RiskConfig::stop_loss_pct` and `take_profit_pct` both default to `None`, which is asserted by a test, so the shipped behaviour is unchanged — a position is still only ever closed by its deadline. `labels/builder.rs`'s `stop_loss_bps` is a *labelling* assumption for training data, not a trading rule, and is not read here. |
 
 ## Dependencies
@@ -528,6 +530,49 @@ total. `provider → receive` is not instrumented anywhere (T3 / SS-48), and
 `receive → decision` exists only as a session total rather than per segment
 (T6). Each gap renders as `NOT-AVAILABLE: <reason> · <owner>` rather than as a
 zero, because a zero reads as "instant" and would be a lie. See D14.
+
+## Company list and company pages (C1, SS-68)
+
+Clicking a stock shows everything we know about it. Two routes on the same
+hand-rolled server, both read-only:
+
+```bash
+# Run the demo session, then serve the pages until Ctrl-C.
+cargo run --release -- --serve-view 127.0.0.1:8080
+
+curl http://127.0.0.1:8080/companies
+curl http://127.0.0.1:8080/company/XCSE.NOVO-B
+```
+
+`GET /companies` lists the 43 instruments with ticker, venue, name, currency,
+briefing age, document count and time of the last event. `GET
+/company/<venue>.<ticker>` renders six sections: identity, briefing,
+documents, recent events and scores, position and realised P&L, and the
+playground link.
+
+**Four of the six sections carry real data; two are named gaps.** Identity
+comes from `config/instruments.toml`; decisions, positions and realised P&L
+come from the session report. Documents render `NOT-AVAILABLE: SS-66` because
+the raw document archive is not built. The playground renders
+`NOT-AVAILABLE: SS-41` because the playground is not built. Both say what is
+missing and who owns it rather than going blank, because a blank reads as
+"nothing to show" and a gap reads as "nothing can be shown yet".
+
+**The events section shows decisions and reason codes, and says why it shows
+nothing else.** `Engine::run`'s audit trail is not reachable from this path,
+and the session report's `DecisionLine` carries a reason code and a detail
+string and nothing else — no headline, no score, no per-event decision time.
+The detail string is prose the evaluator wrote, so deriving a headline from it
+would be inventing data. See D15.
+
+**An unknown id is a 404, not a page rendering nothing.** A page that renders
+for an instrument that does not exist would be a page showing nothing as
+though it were something.
+
+**Read-only, like every other page.** No form, no button, no script, no fetch.
+`POST` is refused by the server for every route, asserted over a socket, so
+the guarantee is the server's and not the page's. SS-43's route enumeration
+still passes — adding routes did not disturb the ones beside them.
 
 ## Audit and latency instrumentation
 
