@@ -272,6 +272,7 @@ rust-stock/
     ├── telemetry/     metrics, tracing
     ├── view/          the read-only live view page (SS-39)
     └── engine.rs      the event loop that orders the layers
+```
 └── tests/             strategy_replay, order_state_machine, risk_limits, broker_paper
 ```
 
@@ -293,6 +294,7 @@ rust-stock/
 | D12 | `submit_buy` keeps its reservation on a transport failure | A timeout leaves it unknown whether the venue took the order, so releasing the capital could let a second order believe it is free. A temporarily-committed balance is the safer failure. |
 | D13 | The event publisher is not wired into the engine yet | SS-37 (W1) builds `src/publish/` — the bounded drop-oldest channel, the `EngineEvent` envelope and the drop counter — and SS-37's acceptance criteria are all about that machinery, so they are met and tested. But the ticket depends on T6 (decision decoupled from execution), which is unbuilt: the publish call belongs in the new execution task, not in `Engine::run` where it would be one more line in a loop that already owns too much. The engine therefore still publishes nothing. A reader attached today would see a drop counter and no events, which is the honest state: W2/W3 attach to this channel once T6 lands. |
 | D14 | The live view's stream is not live yet | SS-39 (W3) serves the page and its `/events` stream, and `--serve-view` seeds the stream with the demo session's rows so a human opening it sees a real session rather than an empty table. Those rows carry `Uuid::nil()` because `SessionReport` keeps no event ids — the page is not claiming a correlation with the audit trail that does not exist. The connection is genuinely live (an event published after the server starts reaches a connected tab within a second, which is AC1 and is tested over a socket), but the only source is the run that just finished: the engine publishes nothing until T6 lands (D13). Two further limits: the rows are published into the ring before any tab has subscribed, so the page's drop counter is fixed at zero rather than reporting five "drops" no reader ever experienced; and the event rows are rendered server-side from the session report, which marks positions to the bid but does not record an event's own provider timestamp, so provider → receive stays a labelled gap. |
+| D15 | No stop-loss or take-profit level is configured | SS-50 wired the price rules that `ExitManager` already had and nothing could reach, because a quote-driven trigger is one of its acceptance criteria. The *levels* are not set: the governing documents specify a maximum *holding* target and nothing about a stop or a target, so inventing one would be inventing a policy the owner never set. `RiskConfig::stop_loss_pct` and `take_profit_pct` both default to `None`, which is asserted by a test, so the shipped behaviour is unchanged — a position is still only ever closed by its deadline. `labels/builder.rs`'s `stop_loss_bps` is a *labelling* assumption for training data, not a trading rule, and is not read here. |
 
 ## Dependencies
 
@@ -336,6 +338,51 @@ cannot grow it.
 
 Durations always use `clock::Mono` (backed by `std::time::Instant`). Wall-clock
 timestamps are for records, never for measurement.
+
+## Exits: three triggers, not one (T7, SS-50)
+
+A position used to be closed only when news arrived **for its symbol**. With no
+further news nothing re-examined it, so the five-minute holding target was a rule
+nothing ever reached — the rule existed and was unit-tested, but the only caller
+of `consider_exits` sat inside `while let Some(event) = news_rx.recv().await`.
+Handover 2 item 1.2-1 (P0-10) flagged exactly this, and the tests could not see
+it because they call `consider_exits` directly.
+
+The run loop is now a `select!` over three sources, and each one is a trigger:
+
+| Trigger | What it does |
+|---|---|
+| News | The original driver. Also sweeps every position, so exits still run before entries (SS-22). |
+| A quote | Price rules are re-evaluated the moment a new quote lands, rather than waiting for the next headline. |
+| A deadline | Every open position's `entry_time + max_holding`, waited on rather than polled. |
+
+**The deadline structure is a min-heap** (`positions::deadline`), so the loop
+waits on the *nearest* deadline rather than walking every position each
+iteration. The clock is injected (`positions::exit_clock`) and is
+**monotonic-derived** by default — `Utc::now()` is never read on this path, so a
+corrected host clock cannot move a deadline the engine has already waited on.
+`Engine::with_exit_clock` is the seam; `ManualExitClock` is the test clock that
+makes it real.
+
+The loop also **never parks while something is actionable**, and it stops when
+both feeds are exhausted: a deadline is only worth waiting for while a price
+still exists to act on.
+
+Three things were found by running this rather than by reading it, and all three
+are covered by tests now:
+
+1. **A closed mpsc channel answers `recv()` immediately, forever.** In a
+   `select!` that branch is permanently ready, so it busy-loops and starves the
+   deadline timer — the original bug, reintroduced by the fix. The news arm is
+   guarded with `if !news_exhausted`.
+2. **`is_over_holding_target` used `>` rather than `>=`.** The deadline structure
+   wakes at *exactly* the target, so with `>` that instant is not over target,
+   `should_exit` returns `None`, and the engine retries a deadline it has already
+   reached — forever. Nothing caught it before because every existing test used
+   ages comfortably inside or outside the target, never the boundary.
+3. **A deadline the sweep could not satisfy would be re-waited forever.** An
+   overdue deadline whose exit cannot be submitted is now dropped with an error
+   log, which is what turns a silent infinite retry into a visible flag.
 
 ## Safety gates on the order path
 

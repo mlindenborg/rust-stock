@@ -68,6 +68,12 @@ impl ExitManager {
         self
     }
 
+    /// The holding target, for diagnostics and tests.
+    #[must_use]
+    pub const fn max_holding_secs(&self) -> u64 {
+        self.max_holding_secs
+    }
+
     /// Evaluate the exit, returning the first rule that fires.
     #[must_use]
     pub fn should_exit(
