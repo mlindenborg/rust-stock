@@ -92,14 +92,14 @@ impl Ack {
         }
     }
 
-    /// An ack for a submission the venue refused, or that never reached it.
+    /// An ack for a venue that answered and refused (SS-46).
     ///
-    /// Synthesises a rejected [`OrderAck`] so the decision stage has exactly one
-    /// shape to match on, rather than two: a venue error and a venue rejection
-    /// both mean the order is not on the book, and both must return the
-    /// reservation.
+    /// The venue looked at the order and said no, so nothing was bought and
+    /// nothing is at risk: the reservation is safe to release.
+    /// venue never answered, so the order may have been accepted and the cash
+    /// must stay held (SS-46). `error` records which of the two this was.
     #[must_use]
-    pub const fn failed(order_id: Uuid, notional: f64, lane: Lane, message: String) -> Self {
+    pub fn refused(order_id: Uuid, notional: f64, lane: Lane, message: String) -> Self {
         Self {
             ack: OrderAck {
                 order_id,
@@ -107,7 +107,7 @@ impl Ack {
                 accepted: false,
                 filled_quantity: 0,
                 fill_price: None,
-                message,
+                message: message.clone(),
             },
             notional,
             lane,
@@ -115,9 +115,45 @@ impl Ack {
         }
     }
 
-    /// Whether the venue accepted the order.
+    /// An ack for a venue that never answered (SS-46).
+    ///
+    /// A timeout or a transport error: the order may or may not exist, so the
+    /// cash must stay held.
+    #[must_use]
+    pub fn unanswered(order_id: Uuid, notional: f64, lane: Lane, message: String) -> Self {
+        Self {
+            ack: OrderAck {
+                order_id,
+                broker_order_id: None,
+                accepted: false,
+                filled_quantity: 0,
+                fill_price: None,
+                message: message.clone(),
+            },
+            notional,
+            lane,
+            error: Some(message),
+        }
+    }
+
     #[must_use]
     pub const fn is_accepted(&self) -> bool {
         self.error.is_none() && self.ack.accepted
+    }
+
+    /// Whether the venue answered and refused: nothing was bought, so the
+    /// reservation is safe to give back.
+    #[must_use]
+    pub const fn is_venue_refusal(&self) -> bool {
+        self.error.is_none() && !self.ack.accepted
+    }
+
+    /// Whether the venue never answered: the order may or may not exist.
+    ///
+    /// The case SS-46 documents as keep-the-reservation - releasing it would
+    /// let a second order spend cash the first may still occupy.
+    #[must_use]
+    pub const fn is_unanswered(&self) -> bool {
+        self.error.is_some()
     }
 }
