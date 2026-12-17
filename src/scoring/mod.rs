@@ -20,10 +20,15 @@
 //! beside the rest of the config, because config owns selection and the trait
 //! owns answering.
 
+pub mod bench_matrix;
 pub mod contracts;
 pub mod scorer;
 pub mod stage;
 
+pub use bench_matrix::{
+    BatchMode, BenchCell, BenchResult, Quantization, SCORER_P99_BUDGET_US, ServingStack, Tier,
+    render_table, run_cell,
+};
 pub use contracts::{Score, ScoreError, ScoreOutcome, ScoreRequest};
 pub use scorer::{RulesScorer, Scorer};
 pub use stage::{ScoringStage, StageConfig, StageError, refusal_reason};

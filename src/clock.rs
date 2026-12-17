@@ -20,6 +20,20 @@ impl Mono {
         Self(Instant::now())
     }
 
+    /// Elapsed nanoseconds since `earlier`.
+    ///
+    /// Used where microsecond resolution would round to zero — the benchmark
+    /// rig's harness floor is a fraction of a microsecond, and reporting 0 us
+    /// there would hide the only number that says the rig can be trusted.
+    #[must_use]
+    pub fn nanos_since(&self, earlier: Mono) -> u64 {
+        self.0
+            .saturating_duration_since(earlier.0)
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
     /// Elapsed milliseconds since `earlier`.
     ///
     /// Saturates at zero rather than going negative, which is what a corrected
