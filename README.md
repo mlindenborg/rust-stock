@@ -240,9 +240,10 @@ RUST_LOG=debug cargo run         # hot-path traces (very verbose)
 POC_LOG_FORMAT=json cargo run    # one JSON object per event
 ```
 
-Configuration comes from `config/strategy.toml`, `config/risk.toml` and
-`config/instruments.toml`, then environment variables prefixed with `POC_`
-(using `__` as the section separator, e.g. `POC_RISK__MAX_SHARES=50`).
+Configuration comes from `config/strategy.toml`, `config/risk.toml`,
+`config/instruments.toml` and `config/sources.toml`, then environment variables
+prefixed with `POC_` (using `__` as the section separator, e.g.
+`POC_RISK__MAX_SHARES=50`).
 
 ## Repository layout (spec §11)
 
@@ -251,7 +252,8 @@ rust-stock/
 ├── Cargo.toml, Cargo.lock, rust-toolchain.toml
 ├── .env.example, .gitignore
 ├── README.md
-├── config/            strategy.toml, risk.toml, instruments.toml
+├── config/            strategy.toml, risk.toml, instruments.toml,
+│                     sources.toml (document source registry)
 ├── migrations/        001_init.sql          (audit store schema)
 ├── data/
 │   ├── fixtures/      strategy_replay.jsonl (synthetic, committed)
@@ -266,6 +268,7 @@ rust-stock/
     ├── cache/         instrument_cache, feature_cache
     ├── strategy/      symbol_resolver, event_filter, evaluator, reason_codes
     ├── risk/          pre_trade, limits, circuit_breaker
+    ├── sources/       terms, registry, validation (SS-65 document sources)
     ├── execution/     broker, broker_adapter, order_manager, idempotency
     ├── positions/     state_machine, exit_manager
     ├── persistence/   writer, schema

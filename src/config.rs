@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::execution::VirtualExchangeConfig;
 use crate::fx::FxRateConfig;
 use crate::model::instrument::{CorporateActionState, InstrumentType};
+use crate::sources::SourceConfig;
 use crate::venues::{
     Currency, EntitlementStatus, LotSize, OrderTypeSupport, SessionKind, TickSize,
     TimeInForceSupport, VenueMic, VenueSession,
@@ -745,6 +746,9 @@ pub struct AppConfig {
     /// Venue profiles, from `config/venues.toml` (SS-10).
     #[serde(default)]
     pub venues: Vec<VenueProfileConfig>,
+    /// Document source registry rows, from config/sources.toml (SS-65).
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
     /// FX configuration, from `config/fx.toml` (SS-10).
     #[serde(default)]
     pub fx: Option<FxConfig>,
@@ -794,6 +798,7 @@ impl Default for AppConfig {
             },
             risk: RiskConfig::default(),
             strategy: StrategyConfig::default(),
+            sources: Vec::new(),
             pre_trade: PreTradeConfig::default(),
             scorer: ScorerConfig::default(),
             risk_governor: GovernorConfig::default(),
@@ -878,7 +883,7 @@ pub struct CliConfig {
     #[arg(
         long,
         value_delimiter = ',',
-        default_value = "config/strategy.toml,config/risk.toml,config/instruments.toml,config/venues.toml,config/fx.toml"
+        default_value = "config/strategy.toml,config/risk.toml,config/instruments.toml,config/venues.toml,config/fx.toml,config/sources.toml"
     )]
     pub config: Vec<String>,
 
@@ -1107,6 +1112,14 @@ impl AppConfig {
             return Err(ConfigValidationError::InvalidStrategyConfig { reason });
         }
 
+        // 10. The document source registry must be internally consistent. An
+        // unapproved or malformed source refuses to start: an archive of
+        // documents we may not hold, discovered later, is worse than a
+        // startup failure (SS-65 AC3).
+        if let Err(reason) = validate_sources(&self.sources) {
+            return Err(ConfigValidationError::InvalidSourceRegistry { reason });
+        }
+
         Ok(())
     }
 
@@ -1268,6 +1281,34 @@ pub enum ConfigValidationError {
     /// The `[strategy]` section is invalid (SS-52).
     #[error("invalid strategy configuration: {reason}")]
     InvalidStrategyConfig { reason: String },
+
+    /// The document source registry is invalid (SS-65).
+    #[error("invalid document source registry: {reason}")]
+    InvalidSourceRegistry { reason: String },
+}
+
+/// Validate the document source registry rows (SS-65).
+///
+/// A row is *valid config* when its fields are complete and its verdict is
+/// approved. An empty registry is valid and means no source has been
+/// registered yet: nothing can be stored, and the coverage report says so.
+///
+/// A free function rather than a method because Vec is foreign: the orphan
+/// rule blocks an inherent impl, and a newtype wrapper for a config slice
+/// would be a type that exists only to satisfy the borrow checker.
+///
+/// # Errors
+///
+/// Returns the first problem found, naming the source, so a refused startup
+/// points at the row to fix.
+pub fn validate_sources(sources: &[SourceConfig]) -> Result<(), String> {
+    for source in sources {
+        let errors = crate::sources::validate_source(source);
+        if let Some(first) = errors.first() {
+            return Err(first.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn default_news_polling_interval_ms() -> u64 {
