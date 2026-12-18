@@ -8,18 +8,30 @@
 //!
 //! ## What "the tests are the deliverable" means here
 //!
-//! W3 and W4 are not built, so there is no HTTP server, no bind address and no
-//! route to enumerate. That makes AC2 and AC3 structural assertions rather than
-//! HTTP-level ones, and saying so is the point: a test that walked a router
-//! table which does not exist yet would pass by vacuity, and a passing vacuous
-//! test is worse than no test because it reads as coverage.
+//! W3 (the live view) and the sandbox's HTTP route are not wired, so there is
+//! no listening server and no route table to walk. That makes the write-path
+//! assertion a structural one rather than an HTTP-level one, and saying so is
+//! the point: a test that walked a router table which does not exist yet would
+//! pass by vacuity, and a passing vacuous test is worse than no test because
+//! it reads as coverage.
+//!
+//! SS-40 changes what this file can honestly claim. `src/sandbox/` now exists
+//! — the synthetic-instrument model, the request validation and the
+//! authorisation rules — so the allowlist below names a thing that is real
+//! rather than a thing that is planned. What it does *not* yet do is listen:
+//! the route is not on the server. So the rule is declared and the thing it
+//! governs is half-built, which is asserted rather than glossed.
 //!
 //! So what is asserted instead:
 //!
-//! - **No write path exists.** Every public entry point that can submit or
-//!   cancel an order is named, and the count is asserted to be the set the
-//!   engine owns. When W4 lands a route, this test fails until that route is
-//!   registered in the allowlist — which is the enforcement the story asks for.
+//! - **No write path exists beyond the declared one.** Every public entry
+//!   point that can submit or cancel an order is named, and the count is
+//!   asserted to be the set the engine owns. A second writer fails this test
+//!   until it is registered in the allowlist — which is the enforcement the
+//!   story asks for.
+//! - **The sandbox's own authorisation rules are tested** in
+//!   `src/sandbox/mod.rs` rather than here, because they are decisions about a
+//!   policy object and not about the repo's text.
 //! - **Nothing renders a secret.** The briefing renderer, the session report
 //!   and the serialized forms are each checked for the field names that carry
 //!   keys.
@@ -59,9 +71,10 @@ impl WriteRoute {
 
 /// Every write route the UI is permitted to expose.
 ///
-/// W4 lands the injector; W3 adds only reads. Until W4 exists this contains one
-/// entry that no code implements yet, which is the honest state: the rule is
-/// declared before the thing it governs.
+/// SS-40 built the injector's model and its authorisation rules
+/// (`src/sandbox/`), so this names a thing that exists. What is not built yet
+/// is the route that listens — so this allowlist documents the rule and the
+/// module it governs, and the HTTP-level enforcement lands with the route.
 pub const ALLOWED_WRITE_ROUTES: &[WriteRoute] = &[WriteRoute::SandboxInjector];
 
 /// The render surface a response is drawn from.

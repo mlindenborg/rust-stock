@@ -32,6 +32,7 @@ fn qualifying(symbol: &str) -> rust_news_trading_poc::model::NewsEvent {
         sentiment_score: 0.9,
         category: rust_news_trading_poc::model::NewsCategory::Earnings,
         confidence: 0.95,
+        synthetic: false,
     }
 }
 

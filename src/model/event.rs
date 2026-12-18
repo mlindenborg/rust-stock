@@ -86,6 +86,19 @@ pub struct NewsEvent {
     pub sentiment_score: f64,
     pub category: NewsCategory,
     pub confidence: f64,
+    /// Whether this event was injected through the sandbox (SS-40).
+    ///
+    /// **The default is `false`, and that default is the safety property.** Every
+    /// surface that consumes training data, KPI numbers or promotion evidence
+    /// reads this to exclude synthetic rows, so an event that does not carry the
+    /// tag — including every fixture and every real feed payload — is real by
+    /// default. A tag that defaulted to true would exclude the training corpus.
+    ///
+    /// `#[serde(default)]` so a JSON fixture written before SS-40 still loads:
+    /// an older file has no such field, and the only honest reading of an
+    /// absent field is "not synthetic".
+    #[serde(default)]
+    pub synthetic: bool,
 }
 
 impl NewsEvent {
@@ -118,6 +131,7 @@ mod tests {
             sentiment_score: score,
             category: NewsCategory::Earnings,
             confidence,
+            synthetic: false,
         }
     }
 

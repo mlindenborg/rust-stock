@@ -119,6 +119,7 @@ fn event(symbol: rust_news_trading_poc::model::Symbol) -> rust_news_trading_poc:
         sentiment_score: 0.9,
         category: rust_news_trading_poc::model::NewsCategory::Earnings,
         confidence: 0.95,
+        synthetic: false,
     }
 }
 

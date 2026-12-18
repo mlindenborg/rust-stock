@@ -109,6 +109,11 @@ impl ScoreRequest {
             sentiment_score: self.sentiment_score,
             category: self.category,
             confidence: self.confidence,
+            // A scorer request is a re-shaping of an event that already
+            // arrived through a feed, so the tag is false here. SS-40 reads
+            // this flag to exclude synthetic rows from training, KPI and
+            // promotion surfaces, and the default must be the honest one.
+            synthetic: false,
         }
     }
 }
