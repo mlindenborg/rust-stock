@@ -114,6 +114,7 @@ fn qualifying_event(symbol: Symbol, headline: &str) -> NewsEvent {
         sentiment_score: 0.9,
         category: NewsCategory::Earnings,
         confidence: 0.95,
+        synthetic: false,
     }
 }
 

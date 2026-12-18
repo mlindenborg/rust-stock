@@ -58,6 +58,7 @@ pub mod positions;
 pub mod promotion;
 pub mod publish;
 pub mod risk;
+pub mod sandbox;
 /// Scoring contract: what crosses the scoring boundary (SS-26).
 pub mod scoring;
 /// One-shot demo run mode and its session report (SS-20).

@@ -1007,6 +1007,10 @@ impl Engine {
                 sentiment_score: 0.0,
                 category: crate::model::NewsCategory::Other,
                 confidence: 0.0,
+                // Real feed data, never sandbox-injected. SS-40 reads this flag to
+                // exclude synthetic rows from training, KPI and promotion surfaces, so
+                // the default is the honest one: an event is real until tagged.
+                synthetic: false,
             };
             if let Some(intent) = self.plan_exit(&event, &position) {
                 self.dispatch_onto(execution, intent);
@@ -1872,6 +1876,7 @@ mod tests {
             sentiment_score: 0.0,
             category: NewsCategory::Other,
             confidence: 0.5,
+            synthetic: false,
         };
 
         let held = engine.positions.get(symbol).cloned();
@@ -1947,6 +1952,7 @@ mod tests {
             sentiment_score: 0.0,
             category: NewsCategory::Other,
             confidence: 0.5,
+            synthetic: false,
         };
 
         let held = engine.positions.get(symbol).cloned();
@@ -2014,6 +2020,7 @@ mod tests {
             sentiment_score: 0.0,
             category: NewsCategory::Other,
             confidence: 0.5,
+            synthetic: false,
         };
 
         // First exit closes the position.
@@ -2083,6 +2090,7 @@ mod tests {
             sentiment_score: 0.0,
             category: NewsCategory::Other,
             confidence: 0.5,
+            synthetic: false,
         };
 
         let held = engine.positions.get(symbol).cloned();
@@ -2302,6 +2310,7 @@ mod tests {
             sentiment_score: 0.9,
             category: NewsCategory::Earnings,
             confidence: 0.95,
+            synthetic: false,
         }
     }
 

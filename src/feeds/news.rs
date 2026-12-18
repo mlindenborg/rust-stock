@@ -408,6 +408,10 @@ pub fn parse_news_response(response: NewsApiResponse) -> ParsedNews {
             sentiment_score: article.sentiment_score.clamp(-1.0, 1.0),
             category,
             confidence: article.confidence.clamp(0.0, 1.0),
+            // Real feed data, never sandbox-injected. SS-40 reads this flag to
+            // exclude synthetic rows from training, KPI and promotion surfaces, so
+            // the default is the honest one: an event is real until tagged.
+            synthetic: false,
         });
     }
 
@@ -487,6 +491,10 @@ impl NewsEventBuilder {
             sentiment_score: self.sentiment_score,
             category: self.category,
             confidence: self.confidence,
+            // Real feed data, never sandbox-injected. SS-40 reads this flag to
+            // exclude synthetic rows from training, KPI and promotion surfaces, so
+            // the default is the honest one: an event is real until tagged.
+            synthetic: false,
         }
     }
 }
