@@ -51,6 +51,7 @@ pub mod explain;
 pub mod feeds;
 /// FX conversion into the base currency, with rate staleness (SS-10).
 pub mod fx;
+pub mod ingest;
 pub mod labels;
 pub mod model;
 pub mod persistence;
