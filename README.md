@@ -286,14 +286,14 @@ rust-stock/
 | D4 | `Engine` is generic over nothing — it owns a `PaperBroker` | Later epics introduce the provider adapter; the seam (`execution::Broker`) already exists. |
 | D5 | `config/instruments.toml`'s `exchange` column is the venue column | SS-8 shipped it as the venue MIC before SS-10 landed. SS-10's identity is `(venue, ISIN)`, so the column now holds a MIC (`XCSE`) and a separate `venue` column would duplicate it. |
 | D6 | Venue session clocks use a fixed UTC offset, not an IANA time zone | This POC runs EU venues with one offset each, so DST transitions are not modelled. Every venue's session times are **placeholders** in `config/venues.toml` pending verification against the venue's published trading-hours spec, which ADR 001 did not record. Correct them before live use. |
-| D7 | `ScoringStage` scores one event at a time | SS-25 lands the queue, the per-event deadline and the fail-closed path — the seam — but one worker means a slow inference still delays the event behind it in the queue. Per-ticker isolation is SS-22's (20+ simultaneous events) job. The stage is not wired into `src/engine.rs`; that is T6's. |
+| D7 | `ScoringStage` scores one event at a time | SS-25 lands the queue, the per-event deadline and the fail-closed path — the seam — but one worker means a slow inference still delays the event behind it in the queue. Per-ticker isolation is SS-22's (20+ simultaneous events) job. SS-71 wired the stage into `Engine::run`: the engine starts one per run, submits a `ScoreRequest` for every event the gates passed, and turns a timeout or an error into a NO-BUY. The queue's decoupling still buys nothing while the engine awaits the answer, which is the part SS-22 needs. |
 | D8 | `RulesScorer` reports `p_edge` 0/1, `expected_net_bps` 0 and `event_type: Other` | It reports the deterministic gates' verdict, not a probability or a forecast, and it does not classify event types — telling a guidance cut from a guidance raise is what the learned backends are for. Inventing any of the three here would turn a threshold into a return estimate. |
 | D9 | The briefing viewer renders **no text** fields | `src/briefing/view.rs` (SS-42) displays `BriefingText` and its `source_doc_ids` when they exist, but nothing fills them yet: that is L4's offline crunch pipeline, which is blocked on owner decision D7. The viewer labels the gap `NOT-AVAILABLE: L4 owns the text-crunch pipeline` in the provenance block rather than rendering an empty field as if a model had written it. |
 | D10 | `--briefing` is a CLI flag, not a web page | W6 renders briefings from a committed JSONL history fixture, offline. The web surface is W1–W3, which need T6 (decision decoupled from execution) and T11 (metrics rewrite) first. Same rendering code serves both; only the transport differs. |
 | D11 | The risk governor's limits are not spec numbers | Addendum §3.4 asks for a governor owning buying power, exposure, positions/day and daily loss but records no values for them, so `[risk_governor]` in `config/risk.toml` holds numbers chosen to make the SS-22 stress scenario assertable, not a real risk appetite. `max_positions` is **not** duplicated there — it stays in `[risk]` and the governor reads it from there. |
 | D12 | `submit_buy` keeps its reservation on a transport failure | A timeout leaves it unknown whether the venue took the order, so releasing the capital could let a second order believe it is free. A temporarily-committed balance is the safer failure. |
-| D13 | The event publisher is not wired into the engine yet | SS-37 (W1) builds `src/publish/` — the bounded drop-oldest channel, the `EngineEvent` envelope and the drop counter — and SS-37's acceptance criteria are all about that machinery, so they are met and tested. But the ticket depends on T6 (decision decoupled from execution), which is unbuilt: the publish call belongs in the new execution task, not in `Engine::run` where it would be one more line in a loop that already owns too much. The engine therefore still publishes nothing. A reader attached today would see a drop counter and no events, which is the honest state: W2/W3 attach to this channel once T6 lands. |
-| D14 | The live view's stream is not live yet | SS-39 (W3) serves the page and its `/events` stream, and `--serve-view` seeds the stream with the demo session's rows so a human opening it sees a real session rather than an empty table. Those rows carry `Uuid::nil()` because `SessionReport` keeps no event ids — the page is not claiming a correlation with the audit trail that does not exist. The connection is genuinely live (an event published after the server starts reaches a connected tab within a second, which is AC1 and is tested over a socket), but the only source is the run that just finished: the engine publishes nothing until T6 lands (D13). Two further limits: the rows are published into the ring before any tab has subscribed, so the page's drop counter is fixed at zero rather than reporting five "drops" no reader ever experienced; and the event rows are rendered server-side from the session report, which marks positions to the bid but does not record an event's own provider timestamp, so provider → receive stays a labelled gap. |
+| D13 | The event publisher is wired for decisions, not for orders | SS-37 (W1) builds `src/publish/` — the bounded drop-oldest channel, the `EngineEvent` envelope and the drop counter — and SS-37's acceptance criteria are all about that machinery, so they are met and tested. SS-71 wired the publisher into the engine: one `scored_decision` event per event that reached the scorer, carrying the score and the per-event decision time. **Order and fill events are still not published.** They are produced on the execution task's ack path, and wiring those is the remaining half of this deviation: a reader attached today sees decisions and no orders, which is the honest state rather than an order event nobody emits. |
+| D14 | The live view's stream is not live yet | SS-39 (W3) serves the page and its `/events` stream, and `--serve-view` seeds the stream with the demo session's rows so a human opening it sees a real session rather than an empty table. Those rows carry `Uuid::nil()` because `SessionReport` keeps no event ids — the page is not claiming a correlation with the audit trail that does not exist. The connection is genuinely live (an event published after the server starts reaches a connected tab within a second, which is AC1 and is tested over a socket), but the only source is the run that just finished: the engine publishes decisions now (SS-71) and this page is still seeded from the session report, not from that channel (D13). Two further limits: the rows are published into the ring before any tab has subscribed, so the page's drop counter is fixed at zero rather than reporting five "drops" no reader ever experienced; and the event rows are rendered server-side from the session report, which marks positions to the bid but does not record an event's own provider timestamp, so provider → receive stays a labelled gap. |
 | D15 | The company page's events section has no headline, score or decision time | SS-68 renders every section the ticket asks for, and three of the six fields in the events section have no source on this path. `Engine::run`'s audit trail is not reachable from the page path (`run_serve_view` goes through `sim::run_scenario`, which does not return the engine), and `SessionReport`'s `DecisionLine` carries a reason code and detail and nothing else — no headline, no score, no per-event decision time. Rather than deriving a headline from the detail string, which is prose the evaluator wrote, the section says so explicitly. Reaching the audit trail from `--serve-view` means either changing `run_scenario`'s return type or re-implementing the scenario drive, and both are outside this story. |
 | D16 | The briefing store is not reachable from `--serve-view` either | The briefing section of the company page renders from pre-rendered HTML the caller supplies, because the only briefing store in the binary is built and consumed inside the same function that would have to hand it over. SS-68's page is therefore driven from the session report and the config, and its briefing section shows the explicit `NOT-AVAILABLE` state until a caller can pass a real briefing through. This is the same shape as D15 and is filed separately because it is a different missing path: the store exists, the wiring does not. |
 | D15 | No stop-loss or take-profit level is configured | SS-50 wired the price rules that `ExitManager` already had and nothing could reach, because a quote-driven trigger is one of its acceptance criteria. The *levels* are not set: the governing documents specify a maximum *holding* target and nothing about a stop or a target, so inventing one would be inventing a policy the owner never set. `RiskConfig::stop_loss_pct` and `take_profit_pct` both default to `None`, which is asserted by a test, so the shipped behaviour is unchanged — a position is still only ever closed by its deadline. `labels/builder.rs`'s `stop_loss_bps` is a *labelling* assumption for training data, not a trading rule, and is not read here. |
@@ -388,10 +388,18 @@ are covered by tests now:
 
 ## Safety gates on the order path
 
-An order must clear, in order: `strategy::Evaluator` → `risk::RiskLimits`
-(size and notional) → `risk::PreTradePolicy` (spread, quote staleness) →
-`execution::OrderManager` → `execution::idempotency` (a retry cannot double-fill)
-→ `risk::CircuitBreaker` (three consecutive venue failures open a 60-second stop).
+An order must clear, in order: the universe allowlist (`UniverseStatus::Allowed`,
+or nothing else runs) → `strategy::Evaluator` → `scoring::ScoringStage` (SS-71:
+only for an event the evaluator passed, and a timeout or an error is a NO-BUY
+rather than a trade) → `risk::Limits` (size and notional) →
+`risk::PreTradePolicy` (spread, quote staleness) → `execution::OrderManager` →
+`execution::idempotency` (a retry cannot double-fill) → `risk::CircuitBreaker`
+(three consecutive venue failures open a 60-second stop).
+
+The scorer's position in that order is the invariant, not an implementation
+detail: it can confirm or veto a trade that already passed the gates, and it can
+never create one. A backend that stops producing scores makes the engine trade
+nothing rather than trade blind.
 
 ## Access control and safety review
 
@@ -454,15 +462,18 @@ the two tables were the same length, so the existing length check passed.
 
 Spec §14 asks for a dashboard or a report. What exists here is the first half of
 one: the engine-side channel a UI would read, with no UI attached yet (see D13).
+The engine publishes into it from SS-71 on.
 
 ```rust
 let publisher = EventPublisher::with_capacity(1024); // DEFAULT_CAPACITY
 let mut ui = publisher.subscribe(); // each subscriber gets its own cursor
 
 // Never awaited, never blocking. A slow reader cannot slow a decision.
-publisher.publish(EngineEvent::decision(
+publisher.publish(EngineEvent::scored_decision(
     "NOVO-B", event_id, "SIGNAL_OK", "sentiment POSITIVE", true,
     Some("Novo beats".into()),
+    Some(score),   // the Score the backend produced, or None
+    1_234,         // this event's measured receive-to-decision time, in µs
 ));
 
 while let Ok(event) = ui.recv().await { /* render a row */ }
@@ -610,9 +621,10 @@ is a lost audit row too, and the original code logged it and moved on.
 
 Three segments are missing and the gaps are recorded rather than papered over:
 `event_age` needs `t_provider`, which only exists once T3 stamps at socket read;
-`scorer` needs the scoring stage wired into the engine, which is T6; and the
-`SubmitToAck`/`AckToFill` pair stays unobserved in paper mode, where fills are
-synchronous.
+`scorer` had no source before SS-71 wired the scoring stage into the engine, and
+that stage is not separately timed — the per-event decision time the engine now
+publishes includes it; and the `SubmitToAck`/`AckToFill` pair stays unobserved in
+paper mode, where fills are synchronous.
 
 ## Tests
 

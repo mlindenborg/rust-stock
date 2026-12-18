@@ -24,19 +24,27 @@
 //!
 //! ## What is deliberately not here
 //!
-//! No HTTP, no WebSocket, no browser. Those are W2 and W3. Two envelope members
-//! the story's bullet list mentions are also absent, and the reason is the same
-//! in both cases: nothing yet produces the values, and inventing a field for
-//! them would put placeholder data on a wire.
+//! No HTTP, no WebSocket, no browser. Those are W2 and W3. One envelope member
+//! the story's bullet list mentions is also absent, for the same reason: nothing
+//! yet produces the value, and inventing a field for it would put placeholder
+//! data on a wire.
 //!
-//! - **`Score`.** The scoring stage produces it, but is not wired into the
-//!   engine (see D7), so there is no score to publish.
 //! - **Per-stage latency.** The engine reports a session's percentiles after the
 //!   fact, not a per-event per-stage breakdown to hand to a live row. That is a
 //!   change to the engine's own instrumentation, not to this channel.
 //!
-//! The engine also publishes nothing yet (D13): the publish call belongs in T6's
-//! execution task, and this story's criteria are all about the machinery.
+//! **`Score` was the other one.** It was absent here because the scoring stage
+//! was not wired into the engine (D7), so there was no score to publish. SS-71
+//! wired it, and the score now rides on every scored decision.
+//!
+//! ## What the engine publishes
+//!
+//! Decisions, from SS-71 on: one [`EngineEvent::scored_decision`] per event that
+//! reached the scorer, carrying the score and the measured per-event decision
+//! time. Orders and fills are *not* published yet (D13): they are produced on
+//! the execution task's ack path, and wiring those is the remaining half of that
+//! deviation. A reader attached today therefore sees decisions and no orders,
+//! which is the honest state rather than an order event nobody emits.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +52,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+use crate::scoring::Score;
 
 /// The default channel capacity.
 ///
@@ -85,6 +95,22 @@ pub enum EngineEventKind {
         /// The event's headline, when the log carries it.
         #[serde(default)]
         headline: Option<String>,
+        /// The score the backend produced, when the event was scored (SS-71).
+        ///
+        /// `None` when the event was never scored — a rejected symbol never
+        /// reaches the scorer — and that is different from a backend that ran
+        /// and failed, which is a `ScoreOutcome::Error` and therefore also
+        /// absent. Both mean "no score", and none of them means "no edge".
+        #[serde(default)]
+        score: Option<Box<Score>>,
+        /// Total time this event took from receive to decision, in microseconds
+        /// (SS-71).
+        ///
+        /// Per-event, not a session percentile: the whole point is that a live
+        /// view can show one row's number rather than an average. `None` when
+        /// the engine did not measure this one.
+        #[serde(default)]
+        decision_us: Option<u64>,
     },
     /// An order was submitted.
     Order {
@@ -128,7 +154,66 @@ impl EngineEvent {
                 detail: detail.into(),
                 buy,
                 headline,
+                score: None,
+                decision_us: None,
             },
+        }
+    }
+
+    /// A decision event carrying the score and the measured decision time (SS-71).
+    ///
+    /// The additive half of [`Self::decision`]: everything `decision` records,
+    /// plus what the scorer produced and how long the whole event took. A
+    /// subscriber reading only the older fields sees exactly the same row.
+    ///
+    /// Eight arguments, which is one past clippy's limit. The parameter list is
+    /// the row's shape — every caller supplies every field of
+    /// `EngineEventKind::Decision` — so the alternative is a parameter struct
+    /// with one constructor as its caller, which would add a type to save a
+    /// lint. Grouping them is the right call the moment a *second* constructor
+    /// needs the same set.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn scored_decision(
+        symbol: &str,
+        event_id: Uuid,
+        reason_code: impl Into<String>,
+        detail: impl Into<String>,
+        buy: bool,
+        headline: Option<String>,
+        score: Option<Score>,
+        decision_us: u64,
+    ) -> Self {
+        Self {
+            emitted_at_ms: chrono::Utc::now().timestamp_millis(),
+            symbol: symbol.to_string(),
+            event_id: Some(event_id),
+            kind: EngineEventKind::Decision {
+                reason_code: reason_code.into(),
+                detail: detail.into(),
+                buy,
+                headline,
+                score: score.map(Box::new),
+                decision_us: Some(decision_us),
+            },
+        }
+    }
+
+    /// The score on a decision event, when there is one.
+    #[must_use]
+    pub fn score(&self) -> Option<&Score> {
+        match &self.kind {
+            EngineEventKind::Decision { score, .. } => score.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The measured decision time on a decision event, in microseconds.
+    #[must_use]
+    pub fn decision_us(&self) -> Option<u64> {
+        match &self.kind {
+            EngineEventKind::Decision { decision_us, .. } => *decision_us,
+            _ => None,
         }
     }
 
@@ -647,6 +732,52 @@ mod tests {
         let back: EngineEvent = serde_json::from_str(&json).expect("deserialises");
 
         assert_eq!(event, back);
+    }
+
+    /// AC2 (SS-71): a scored decision survives the wire *with* its score and
+    /// its measured time, so a subscriber reading JSON sees the numbers rather
+    /// than the fact that they exist.
+    ///
+    /// The other half is the additive promise: a payload written before SS-71,
+    /// with neither field, still parses — to `None`, not to a failure.
+    #[test]
+    fn a_scored_decision_survives_the_wire_round_trip() {
+        let event = EngineEvent::scored_decision(
+            "NOVO-B",
+            Uuid::new_v4(),
+            "SIGNAL_OK",
+            "sentiment POSITIVE",
+            true,
+            Some("Novo beats".into()),
+            Some(crate::scoring::Score {
+                event_id: Uuid::nil(),
+                p_edge: 0.62,
+                expected_net_bps: 24.5,
+                confidence: 0.71,
+                event_type: crate::briefing::EventType::EarningsBeat,
+                subject_is_ticker: true,
+                model_version: "rules".into(),
+                briefing_hash: "sha256:9f86d081884c7d65".into(),
+                latency_us: 812,
+            }),
+            1_234,
+        );
+
+        let json = serde_json::to_string(&event).expect("serialises");
+        let back: EngineEvent = serde_json::from_str(&json).expect("deserialises");
+
+        assert_eq!(event, back);
+        let score = back.score().expect("the score survives the wire");
+        assert_eq!(score.p_edge, 0.62);
+        assert_eq!(score.expected_net_bps, 24.5);
+        assert_eq!(back.decision_us(), Some(1_234));
+
+        // Written before SS-71: no score, no decision time, and still a row.
+        let legacy = r#"{"emitted_at_ms":0,"symbol":"NOVO-B","kind":{"kind":"decision","reason_code":"SIGNAL_OK","detail":"sentiment POSITIVE","buy":true}}"#;
+        let back: EngineEvent =
+            serde_json::from_str(legacy).expect("an older payload must still parse");
+        assert_eq!(back.score(), None);
+        assert_eq!(back.decision_us(), None);
     }
 
     /// A zero capacity is raised to one rather than dropping everything, which

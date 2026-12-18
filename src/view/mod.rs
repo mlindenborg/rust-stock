@@ -32,11 +32,12 @@
 //!   timestamp against the instant this process saw the event; that is T3
 //!   (SS-48). Rendered as an explicit gap, never as a zero, because a zero reads
 //!   as "instant" and would be a lie.
-//! - **receive → decision** — the `feed_to_rules` segment. Exposed only as a
-//!   session total today (`Engine::latency_percentiles`); the per-segment
-//!   accessor would mean editing `src/engine.rs`, which another agent is
-//!   rewiring for T6. So this slot is also a gap, stated rather than faked by
-//!   re-labelling the total.
+//! - **receive → decision** — the session's percentiles, which SS-71 corrected:
+//!   the engine used to measure receive-to-the-*start*-of-the-rules and call it
+//!   the decision time, so the scorer's own cost was outside the number. The
+//!   per-event figure is published on `EngineEvent::decision_us` (SS-71), but
+//!   this page is seeded from the session report rather than from that channel,
+//!   so the per-row number stays a gap (D13).
 //! - **receive → ack** — the session's end-to-end total, which is exactly this
 //!   number. Populated, with the sample count beside it so a thin p95 is visible
 //!   as thin.
@@ -271,6 +272,10 @@ pub fn event_row(event: &EngineEvent) -> Option<String> {
             detail,
             buy,
             headline,
+            // The score and the per-event decision time SS-71 added are not
+            // rendered here yet: filling the company page's named gaps is
+            // SS-70's, and this row's contract is the reason code.
+            ..
         } => {
             // The fail-closed gate, before anything is rendered.
             if reason_code.trim().is_empty() {

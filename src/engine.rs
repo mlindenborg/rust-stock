@@ -5,6 +5,7 @@
 //!  [NewsFeed] ──▶ Engine::run ──▶ [MarketDataFeed]
 //!                     │  quote cache (drained each iteration)
 //!                     ├─ strategy::Evaluator   → RuleDecision
+//!                     ├─ scoring::ScoringStage → Score (SS-71, after the gates)
 //!                     ├─ risk::RiskLimits      → hard caps
 //!                     ├─ risk::PreTradePolicy  → market quality
 //!                     ├─ execution::OrderManager
@@ -24,24 +25,30 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::cache::{InstrumentCache, QuoteSlots};
 use crate::clock::Mono;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ScorerBackend};
 use crate::execution::{Ack, Broker, ExecutionHandle, ExecutionTask, Intent, Lane, PaperBroker};
 use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
+use crate::model::instrument::InstrumentId;
 use crate::model::{NewsEvent, Order, OrderSide, OrderType, Position, Quote, RuleDecision, Symbol};
 use crate::persistence::{AuditRecord, AuditWriter, InMemoryAuditWriter};
 use crate::positions::{
     ExitClock, ExitDeadline, ExitDeadlines, ExitManager, ExitReason, MonotonicExitClock,
     PositionTracker,
 };
+use crate::publish::{EngineEvent, EventPublisher};
 use crate::risk::{CircuitBreaker, GovernorSnapshot, PreTradePolicy, RiskGovernor, RiskLimits};
-use crate::strategy::Evaluator;
+use crate::scoring::{
+    RulesScorer, Score, ScoreRequest, Scorer, ScoringStage, StageConfig, refusal_reason,
+};
+use crate::strategy::{Evaluator, EvaluatorThresholds, ReasonCode};
 use crate::telemetry::metric_registry::{
     DECISION_TO_ORDER_SUBMIT_MS, MetricRegistry, NEWS_EVENT_AGE_MS, NEWS_RECEIVE_TO_DECISION_MS,
     STAGE_CACHE_LOOKUP_MS, STAGE_RULES_MS,
@@ -49,6 +56,7 @@ use crate::telemetry::metric_registry::{
 use crate::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use crate::telemetry::spans::StageTimer;
 use crate::universe::Allowlist;
+use crate::venues::VenueMic;
 
 /// Engine-level errors.
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +139,30 @@ pub struct Engine {
     /// survive past the log line: a burst that is refused must be visible in the
     /// session report, not only in stderr.
     governor_denials: Vec<(Uuid, &'static str, String)>,
+    /// The scoring backend (SS-71). Built once from the already-validated
+    /// config and shared behind an `Arc`.
+    ///
+    /// The stage itself is **not** a field: it is a task, a task needs a
+    /// runtime, and an engine is constructible outside one (a test builds one
+    /// without ever running it). `run` starts it from this backend, exactly as
+    /// it starts the execution task.
+    scorer: Arc<dyn Scorer>,
+    /// How the scoring stage runs: its queue depth and its per-event deadline
+    /// (SS-71).
+    stage_config: StageConfig,
+    /// The live-view publisher (SS-37), finally wired to the engine (SS-71).
+    ///
+    /// Until now nothing constructed one, so decisions were never published and
+    /// the live view had no per-event rows to read.
+    publisher: EventPublisher,
+    /// The monotonic zero a score request's `t_recv_mono` is measured from
+    /// (SS-71).
+    ///
+    /// A `Duration` needs an origin, and the origin has to be the engine's own
+    /// clock rather than the provider's: a backend measuring event age against
+    /// `t_recv_mono` must not read a wall clock a provider controls. Captured
+    /// once at construction, so a request costs no clock read.
+    started_at: Mono,
     /// The live end of the execution task (T6).
     ///
     /// None until something attaches one: an engine built by a test that drives
@@ -223,6 +255,18 @@ impl Engine {
         let (broker, simulator) = Self::select_broker(&config);
 
         let evaluator = Evaluator::from_config(&config);
+        // SS-71: the scorer, finally wired. The backend is a config question
+        // `ScorerConfig::validate` has already answered, so an unimplemented
+        // backend never reaches here from a loaded config; the thresholds are
+        // the evaluator's own, so the rules backend cannot drift from the
+        // gates it reports (SS-25).
+        let scorer = Self::select_scorer(&config, evaluator.thresholds());
+        // The deadline comes from the same `[scorer]` section the scoring tests
+        // read, so the number in the file is the number the stage enforces.
+        let stage_config = StageConfig {
+            deadline: config.scorer.deadline(),
+            ..StageConfig::default()
+        };
         let limits = RiskLimits::from_config(&config.risk);
         let governor = RiskGovernor::new(config.risk_governor.clone());
         let pre_trade = PreTradePolicy::from_config(&config.pre_trade);
@@ -248,6 +292,7 @@ impl Engine {
             universe = %universe.coverage(),
             max_holding_secs = config.risk.max_holding_secs,
             p95_target_ms = config.latency_targets.p95_ms,
+            scorer = %config.scorer.backend,
             "engine created"
         );
 
@@ -273,6 +318,10 @@ impl Engine {
             simulator,
             stalled_exits: HashMap::new(),
             governor_denials: Vec::new(),
+            scorer,
+            stage_config,
+            publisher: EventPublisher::new(),
+            started_at: Mono::now(),
             execution: None,
             in_flight: HashMap::new(),
             deadlines: ExitDeadlines::new(),
@@ -316,10 +365,63 @@ impl Engine {
         (std::sync::Arc::new(simulator.clone()), Some(simulator))
     }
 
+    /// Pick the scoring backend the config asks for (SS-71).
+    ///
+    /// The one place that knows which backends exist. `Rules` is the executing
+    /// backend and the baseline every other one has to beat; `encoder` and `llm`
+    /// are SS-31 and SS-34 and are not built.
+    ///
+    /// `ScorerConfig::validate` already refuses an unimplemented backend at
+    /// startup, so the other two arms are reachable only from an engine built
+    /// directly with such a config. They then degrade onto the rules baseline
+    /// with an error logged, the same way [`Self::select_broker`] falls back to
+    /// paper: a broken scoring config must not become an engine that scores
+    /// nothing at all, and "no score" is fail-closed, not "no trading".
+    ///
+    /// The match stays exhaustive instead of a `let else` so a backend added
+    /// later is a compile error here rather than a silently rules-scored event.
+    fn select_scorer(config: &AppConfig, thresholds: EvaluatorThresholds) -> Arc<dyn Scorer> {
+        match config.scorer.backend {
+            ScorerBackend::Rules => Arc::new(RulesScorer::new(thresholds)),
+            ScorerBackend::Encoder | ScorerBackend::Llm => {
+                tracing::error!(
+                    backend = %config.scorer.backend,
+                    "scorer backend is not implemented; falling back to the rules baseline"
+                );
+                Arc::new(RulesScorer::new(thresholds))
+            }
+        }
+    }
+
     /// The configuration this engine was built with.
     #[must_use]
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    /// The live-view publisher, so a subscriber can be attached before the loop
+    /// starts and read the rows it produces (SS-71).
+    ///
+    /// A reader that subscribes *after* the loop has finished sees nothing: the
+    /// ring is bounded and a subscriber's cursor starts at the current write
+    /// position. Attach first, then run.
+    #[must_use]
+    pub fn publisher(&self) -> &EventPublisher {
+        &self.publisher
+    }
+
+    /// Replace the scoring backend (SS-71).
+    ///
+    /// The seam that makes the fail-closed path testable: a backend that times
+    /// out or errors cannot be reached through config, because
+    /// [`crate::config::ScorerConfig::validate`] refuses a backend that does not
+    /// exist. A test's stub is wired exactly the way production wires the rules
+    /// backend — one field, one stage, the same call site — so what the test
+    /// proves is the engine's path rather than a shortcut around it.
+    #[must_use]
+    pub fn with_scorer(mut self, scorer: Arc<dyn Scorer>) -> Self {
+        self.scorer = scorer;
+        self
     }
 
     /// Reference data loaded from `config/instruments.toml` at startup.
@@ -579,6 +681,17 @@ impl Engine {
         let mut execution =
             ExecutionTask::new(std::sync::Arc::clone(&self.broker), LANE_DEPTH).spawn();
 
+        // SS-71: the scoring stage starts with the loop, not with the engine.
+        // A stage is a task and a task needs a runtime, and an engine is
+        // constructible outside one (a test builds one without running it), so
+        // this is a loop local for the same reason the execution task is.
+        //
+        // It holds one worker: a slow backend delays the event behind it in the
+        // queue, which is the seam SS-22 needs and not the parallelism this
+        // story claims. What the engine gets today is the deadline and the
+        // fail-closed path, which is what the scoring seam promises a caller.
+        let scoring = ScoringStage::start(Arc::clone(&self.scorer), self.stage_config);
+
         loop {
             // Give the executor a turn before taking the next event, then apply
             // whatever it has already answered.
@@ -631,7 +744,9 @@ impl Engine {
                 // this story fixes, reintroduced by the fix.
                 news = news_rx.recv(), if !news_exhausted => {
                     match news {
-                        Some(event) => self.process_news_event(event, &execution).await,
+                        Some(event) => {
+                                    self.process_news_event(event, &execution, &scoring).await
+                                }
                         None => {
                             // The feed is done. Waiting for a deadline is only
                             // worth it while market data still arrives, because
@@ -719,13 +834,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Process one news event: audit, exits, gates, decision, submission.
+    /// Process one news event: audit, exits, gates, scoring, decision,
+    /// submission, publish.
     ///
     /// Extracted from the run loop when the loop became a `select!` over three
-    /// sources (SS-50). The body is exactly what it was inside
-    /// `while let Some(event) = news_rx.recv().await` — the change is structural,
-    /// not behavioural, and the per-event order is untouched.
-    async fn process_news_event(&mut self, event: NewsEvent, execution: &ExecutionHandle) {
+    /// sources (SS-50). The per-event order is the architecture: exits, then
+    /// the cheapest gate, then the rules, then the scorer, then the money.
+    async fn process_news_event(
+        &mut self,
+        event: NewsEvent,
+        execution: &ExecutionHandle,
+        scoring: &ScoringStage,
+    ) {
         // Stage timing starts here, before anything else touches the event,
         // because "local receive" is the zero point for every spec §9 metric.
         let received_at = Mono::now();
@@ -788,7 +908,7 @@ impl Engine {
         };
 
         let rules_started = Mono::now();
-        let decision = match rejected {
+        let mut decision = match rejected {
             Some(reason) => RuleDecision::NoBuy {
                 reason,
                 config_version: self.config.config_version.clone(),
@@ -797,6 +917,30 @@ impl Engine {
                 .evaluator
                 .evaluate(&event, quote.as_ref(), existing_position.as_ref()),
         };
+
+        // SS-71: the scorer, after every gate that can refuse the event and
+        // before anything that spends money on it (addendum §1.3, §2.6).
+        //
+        // The order is invariant 4. The gates run first, so the scorer's answer
+        // can only confirm or veto a trade that already passed them — it can
+        // never create one. It is called only for a `Buy`, which is also why an
+        // event the gates refused never reaches a backend: that event has no
+        // scoring question, and every rejection is recorded with the gate's own
+        // reason code rather than a backend's.
+        let mut score = None;
+        if let RuleDecision::Buy { .. } = &decision {
+            match self.score_event(&event, received_at, scoring).await {
+                Ok(scored) => score = scored,
+                // Fail closed: no score is a NO-BUY carrying the reason the
+                // scoring seam produced, never a score of zero (SS-25).
+                Err(reason) => {
+                    decision = RuleDecision::NoBuy {
+                        reason,
+                        config_version: self.config.config_version.clone(),
+                    }
+                }
+            }
+        }
         self.record_decision(&event, &decision);
         // Parse+resolve, cache lookup and rules are not separately measurable
         // inside `evaluate` yet; the three existing marks bound them, and
@@ -804,8 +948,34 @@ impl Engine {
         stages.mark(rules_started, NEWS_EVENT_AGE_MS);
         stages.mark(Mono::now(), STAGE_RULES_MS);
 
+        // The total, measured where the decision is actually final: after the
+        // scorer has answered, before anything that spends money.
+        //
+        // It used to be `rules_started.micros_since(received_at)` — receive to
+        // the *start* of the rules, which is the same quantity the
+        // `feed_to_rules_us` snapshot records and is not a decision time at
+        // all. Fixing that is this story's job, because the scorer is now part
+        // of what makes a decision and SS-70 compares this number against the
+        // engine's own segments.
+        //
+        // One read, shared by the metric and the published row: the decision is
+        // not final before this point, so measuring earlier would report the
+        // pre-bridge number as the whole one.
+        let decision_us = Mono::now().micros_since(received_at);
+        let (reason_code, detail) = Self::decision_code_and_detail(&decision);
+        self.publisher.publish(EngineEvent::scored_decision(
+            event.symbol.as_str(),
+            event.id,
+            reason_code,
+            detail,
+            decision.is_buy(),
+            Some(event.headline.clone()),
+            score,
+            decision_us,
+        ));
+
         let submit_started = Mono::now();
-        let was_buy = matches!(decision, RuleDecision::Buy { .. });
+        let was_buy = decision.is_buy();
         if let RuleDecision::Buy { max_shares, .. } = &decision {
             if let Some(intent) = self.plan_buy(&event, quote.as_ref(), *max_shares) {
                 self.dispatch_onto(execution, intent);
@@ -818,7 +988,7 @@ impl Engine {
             );
         }
 
-        let decision_ms = rules_started.micros_since(received_at) / 1_000;
+        let decision_ms = decision_us / 1_000;
         let submit_ms = Mono::now().micros_since(submit_started) / 1_000;
         self.metrics
             .observe(NEWS_RECEIVE_TO_DECISION_MS, decision_ms);
@@ -1378,21 +1548,136 @@ impl Engine {
         }
     }
 
-    fn record_decision(&mut self, event: &NewsEvent, decision: &RuleDecision) {
+    /// The stable code and the audit detail for one decision.
+    ///
+    /// The code is everything before the first ": "; the detail is the whole
+    /// audit string (see `strategy::reason_codes`). Both the audit row and the
+    /// published event need the pair, and they must agree: a reviewer comparing
+    /// a row in the store against a row on the wire is comparing the same split.
+    fn decision_code_and_detail(decision: &RuleDecision) -> (String, String) {
         let reason = decision.reason();
-        // The stable code is everything before the first ": "; the detail is the
-        // whole audit string (see strategy::reason_codes).
-        let reason_code = reason.split(':').next().unwrap_or(reason).trim();
+        let code = reason.split(':').next().unwrap_or(reason).trim();
+        (code.to_string(), reason.to_string())
+    }
+
+    fn record_decision(&mut self, event: &NewsEvent, decision: &RuleDecision) {
+        let (reason_code, detail) = Self::decision_code_and_detail(decision);
         // Audit failures must never break the trading loop (see the note in `run`).
         if let Err(err) = self.audit.record(AuditRecord::Decision {
             event_id: event.id,
             symbol: event.symbol,
-            reason_code: reason_code.to_string(),
-            detail: reason.to_string(),
+            reason_code,
+            detail,
         }) {
             self.audit_failures += 1;
             tracing::error!(error = %err, "audit write failed for decision");
         }
+    }
+
+    /// Score one event through the configured backend (SS-71).
+    ///
+    /// Called only for an event the gates already passed — see the call site for
+    /// why that order is invariant 4 — so the answer can confirm or veto a trade
+    /// but never create one. A backend that cannot answer fails closed here as a
+    /// NO-BUY: `Err` carries the reason string the decision and the audit row
+    /// then record, so a scoring failure is replayable rather than invisible
+    /// (addendum 2 §2.4).
+    ///
+    /// `Ok(None)` is deliberately not a case. An event the gates passed either
+    /// scores or it does not, and "does not" is an error with a reason.
+    async fn score_event(
+        &self,
+        event: &NewsEvent,
+        received: Mono,
+        scoring: &ScoringStage,
+    ) -> Result<Option<Score>, String> {
+        // The request's identity is `(venue, ticker)`, and the venue comes from
+        // the instrument cache — the only place in the engine that knows it.
+        // A symbol without a row, or with an exchange that is not a registered
+        // MIC, cannot be scored against a venue it did not declare.
+        let Some(instrument_id) = self.instrument_id(event.symbol) else {
+            return Err(ReasonCode::UnknownSymbol.with_detail(format!(
+                "no venue-qualified identity for {}; cannot be scored",
+                event.symbol
+            )));
+        };
+
+        let outcome = match scoring
+            .submit(ScoreRequest {
+                event_id: event.id,
+                instrument_id,
+                symbol: event.symbol,
+                headline: event.headline.clone(),
+                // First sentence only: the rest of an article never enters the
+                // hot path (addendum 2 §2.3).
+                lead_text: first_sentence(&event.body_summary),
+                category: event.category,
+                sentiment: event.sentiment,
+                sentiment_score: event.sentiment_score,
+                confidence: event.confidence,
+                // The receive stamp from the engine's own clock, measured
+                // against the origin captured at construction. The feed's
+                // `published_at` is a provider clock and is deliberately not
+                // used here: a backend that measures event age must not read a
+                // time the provider controls (spec §16's three-clock split).
+                t_recv_mono: std::time::Duration::from_micros(
+                    received.micros_since(self.started_at),
+                ),
+                briefing_hash: self.briefing_hash(event),
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            // A closed stage cannot answer anything, which is the same fail-closed
+            // shape as a backend that errors. Not retried: the event is over.
+            Err(err) => {
+                return Err(ReasonCode::ScorerError.with_detail(err.to_string()));
+            }
+        };
+
+        if let Some(score) = outcome.score() {
+            return Ok(Some(score.clone()));
+        }
+        // SS-25's own fail-closed mapping, reused rather than re-derived: a
+        // timeout is SCORER_TIMEOUT, an error is SCORER_ERROR.
+        let code = refusal_reason(&outcome).unwrap_or(ReasonCode::ScorerError);
+        let detail = outcome
+            .failure_reason()
+            .unwrap_or_else(|| "the scorer produced no score".to_string());
+        Err(code.with_detail(detail))
+    }
+
+    /// The venue-qualified identity a score request carries (SS-71).
+    ///
+    /// `None` when the instrument cache has no row for the symbol, or the row's
+    /// exchange is not a registered MIC. Both are config faults the allowlist
+    /// gate should already have refused, so the caller fails closed on them
+    /// rather than scoring against a venue it guessed.
+    fn instrument_id(&self, symbol: Symbol) -> Option<InstrumentId> {
+        let info = self.instruments.get(symbol)?;
+        let venue = info.exchange.parse::<VenueMic>().ok()?;
+        Some(InstrumentId::new(venue, symbol.as_str()))
+    }
+
+    /// The briefing hash a score request carries (SS-71).
+    ///
+    /// The engine holds no briefing store yet — SS-27 built the store, and
+    /// wiring a generation into the engine is a later story — so there is no
+    /// `CompanyBriefing` here to digest. Digesting nothing and calling it a
+    /// briefing hash would be a traceability claim the code cannot support, so
+    /// this reports what the score *was* computed from instead: the event, the
+    /// instrument, and the config version that selected the gates. Those three
+    /// are hashed into a stable `sha256:`-prefixed value, which is what SS-26's
+    /// "a score can be reproduced" rule asks of it until a briefing generation is
+    /// wired in — at which point the digest comes from there.
+    fn briefing_hash(&self, event: &NewsEvent) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(event.id.as_bytes());
+        hasher.update(event.symbol.as_str().as_bytes());
+        hasher.update(self.config.config_version.as_bytes());
+        let digest = hasher.finalize();
+        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
     }
 
     /// Everything about an entry that does not need the venue (T6).
@@ -1656,12 +1941,46 @@ impl Engine {
     }
 }
 
+/// The first sentence of a body summary, which is all the scoring seam is
+/// allowed to read (addendum 2 §2.3: the hot path sees the headline and the
+/// first sentence, never the rest of an article).
+///
+/// A sentence ends at the first `.`, `!` or `?` that is followed by whitespace
+/// or by the end of the text. That keeps a period *inside* a word ("e.g." in
+/// "e.g. margins") from ending the sentence, and it does not keep an
+/// abbreviation followed by a space ("U.S. GDP rose") from doing so — the lead
+/// text comes out one token short there, which is accepted rather than worked
+/// around: a heuristic that guessed at abbreviations would be a second opinion
+/// about the text on the hot path, and a lead text that is slightly short costs
+/// a backend nothing it was entitled to. A body with no terminator at all is
+/// returned whole.
+fn first_sentence(body: &str) -> String {
+    let mut end = body.len();
+    for (index, character) in body.char_indices() {
+        if matches!(character, '.' | '!' | '?') {
+            let rest = &body[index + character.len_utf8()..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                end = index;
+                break;
+            }
+        }
+    }
+    body[..end].trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::execution::VirtualExchangeConfig;
+    use crate::feeds::in_memory::{InMemoryNewsFeed, InMemoryQuoteFeed};
     use crate::feeds::market_data::InMemoryQuoteProvider;
     use crate::model::{NewsCategory, Sentiment};
+    use crate::publish::EngineEventKind;
+    use crate::scoring::ScoreOutcome;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::broadcast;
 
     /// SS-51: the feed task *publishes* into the slots rather than forwarding
     /// into a channel, and a burst leaves the newest quote in the slot.
@@ -2325,5 +2644,496 @@ mod tests {
             previous_close: Some(price),
             timestamp: chrono::Utc::now(),
         }
+    }
+
+    // ----------------------------------------------------------------
+    // SS-71: the scoring bridge — a real Score per event, published and timed
+    // ----------------------------------------------------------------
+
+    /// The shipped config, whose universe is allowed.
+    ///
+    /// `AppConfig::default()`'s built-in fallback rows carry no provenance, so
+    /// `Allowlist::build` fails the whole universe closed and every event is
+    /// rejected at the first gate. That is the correct behaviour and the wrong
+    /// setup for a test that needs an event to reach the scorer, so these tests
+    /// load the config the engine actually runs with.
+    fn tradable_config() -> AppConfig {
+        AppConfig::load(&[
+            "config/strategy.toml",
+            "config/risk.toml",
+            "config/instruments.toml",
+            "config/venues.toml",
+            "config/fx.toml",
+        ])
+        .expect("the shipped config must load")
+    }
+
+    /// Everything a subscriber has buffered, in order.
+    ///
+    /// Tolerates tokio's one-off `Lagged` report, which is a reader's copy of a
+    /// loss the publisher already counted (SS-37): stopping on it would drop
+    /// events the reader did receive.
+    fn drain(rows: &mut crate::publish::Subscriber) -> Vec<EngineEvent> {
+        let mut drained = Vec::new();
+        loop {
+            match rows.try_recv() {
+                Ok(event) => drained.push(event),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        drained
+    }
+
+    /// The decision rows the publisher produced, in the order it wrote them.
+    fn decision_rows(rows: &mut crate::publish::Subscriber) -> Vec<EngineEvent> {
+        drain(rows)
+            .into_iter()
+            .filter(|event| matches!(event.kind, EngineEventKind::Decision { .. }))
+            .collect()
+    }
+
+    /// Drive one event through the engine and return what it published.
+    ///
+    /// The subscriber is attached *before* the loop starts, because a cursor
+    /// begins at the current write position: a reader that subscribes after the
+    /// session would see nothing at all.
+    async fn publish_one_event(
+        engine: &mut Engine,
+        event: NewsEvent,
+        quote: Quote,
+    ) -> Vec<EngineEvent> {
+        let mut rows = engine.publisher().subscribe();
+        let news: Arc<dyn crate::feeds::news::NewsFeed> =
+            Arc::new(InMemoryNewsFeed::new("scoring-news", vec![event]));
+        let quotes: Arc<dyn crate::feeds::market_data::MarketDataFeed> =
+            Arc::new(InMemoryQuoteFeed::new("scoring-quotes", vec![quote]));
+
+        engine
+            .run(news, quotes)
+            .await
+            .expect("a one-event session must complete");
+
+        let rows = decision_rows(&mut rows);
+        assert!(!rows.is_empty(), "one event must publish one decision");
+        rows
+    }
+
+    /// Every decision's reason code, in the order the audit trail recorded them.
+    fn decision_codes(engine: &Engine) -> Vec<String> {
+        engine
+            .audit_records()
+            .into_iter()
+            .filter_map(|record| match record {
+                AuditRecord::Decision { reason_code, .. } => Some(reason_code),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A backend that reports a score and counts how often it was asked.
+    ///
+    /// The counter is what AC4 and AC5 assert on: a call the gates should have
+    /// prevented is invisible in the decision, and a call from the order or exit
+    /// path is invisible in every other assertion here.
+    #[derive(Debug, Default)]
+    struct CountingScorer {
+        calls: AtomicUsize,
+    }
+
+    impl CountingScorer {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Scorer for CountingScorer {
+        fn name(&self) -> &str {
+            "counting"
+        }
+
+        async fn score(&self, request: &ScoreRequest, _deadline: Duration) -> ScoreOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ScoreOutcome::Scored(Score {
+                event_id: request.event_id,
+                // Deliberately confident: if the engine let a score *create* a
+                // trade, this is the score that would do it.
+                p_edge: 0.99,
+                expected_net_bps: 40.0,
+                confidence: 0.99,
+                event_type: crate::briefing::EventType::GuidanceRaise,
+                subject_is_ticker: true,
+                model_version: "counting".into(),
+                briefing_hash: request.briefing_hash.clone(),
+                latency_us: 0,
+            })
+        }
+    }
+
+    /// A backend that never answers inside its deadline (SS-25's timeout path).
+    #[derive(Debug)]
+    struct SlowScorer;
+
+    #[async_trait::async_trait]
+    impl Scorer for SlowScorer {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        async fn score(&self, _request: &ScoreRequest, deadline: Duration) -> ScoreOutcome {
+            // Well past any budget config would set, so the deadline is what
+            // answers rather than the backend.
+            tokio::time::sleep(deadline + Duration::from_millis(200)).await;
+            ScoreOutcome::Timeout
+        }
+    }
+
+    /// A backend that errors on every request (SS-25's fail-closed path).
+    #[derive(Debug)]
+    struct FailingScorer;
+
+    #[async_trait::async_trait]
+    impl Scorer for FailingScorer {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        async fn score(&self, _request: &ScoreRequest, _deadline: Duration) -> ScoreOutcome {
+            ScoreOutcome::Error {
+                reason: "backend unavailable".into(),
+            }
+        }
+    }
+
+    /// AC1 and AC2: a decision produced by `Engine::run` carries the score, and
+    /// the published row carries the score and the per-event decision time.
+    ///
+    /// The rules backend reports the gates' verdict (SS-25), so the score's
+    /// fields are the baseline's own: `p_edge` 1.0, no net-edge estimate, full
+    /// confidence, no event classification.
+    #[tokio::test]
+    async fn a_decision_carries_the_score_and_the_time_it_took() {
+        let mut engine = Engine::new(tradable_config());
+        let symbol = Symbol("NOVO-B");
+        let event = entry_event(Uuid::new_v4(), symbol);
+        let rows = publish_one_event(&mut engine, event, entry_quote(symbol, 90.0)).await;
+
+        let EngineEventKind::Decision {
+            reason_code,
+            buy,
+            score,
+            decision_us,
+            ..
+        } = &rows[0].kind
+        else {
+            unreachable!("filtered to decision rows")
+        };
+
+        // AC1: the score, with the four fields the criterion names.
+        let score = score.as_ref().expect("a scored decision carries its score");
+        assert_eq!(score.p_edge, 1.0);
+        assert_eq!(score.expected_net_bps, 0.0);
+        assert_eq!(score.confidence, 1.0);
+        assert_eq!(score.event_type, crate::briefing::EventType::Other);
+        // Traceable: a score names the version and what it was scored against.
+        assert_eq!(score.model_version, "rules");
+        assert!(!score.briefing_hash.is_empty());
+
+        // AC2: per-event decision time, not a session percentile.
+        assert!(
+            decision_us.expect("a timed decision") > 0,
+            "the row must carry the measured time, not a zero"
+        );
+
+        // And the decision itself is untouched by the bridge: the gates' own
+        // reason code, and the order it earned.
+        assert_eq!(reason_code, "SIGNAL_OK");
+        assert!(*buy, "a qualifying event still buys");
+        assert_eq!(decision_codes(&engine), vec!["SIGNAL_OK".to_string()]);
+        assert_eq!(order_ids(&engine).len(), 1, "the order path still runs");
+    }
+
+    /// AC3: a backend that cannot answer in time is a NO-BUY carrying
+    /// SCORER_TIMEOUT — not a trade, and not a score of zero.
+    #[tokio::test]
+    async fn a_scorer_timeout_fails_closed_to_no_buy() {
+        let mut engine = Engine::new(tradable_config()).with_scorer(Arc::new(SlowScorer));
+        let symbol = Symbol("NOVO-B");
+        let rows = publish_one_event(
+            &mut engine,
+            entry_event(Uuid::new_v4(), symbol),
+            entry_quote(symbol, 90.0),
+        )
+        .await;
+
+        let EngineEventKind::Decision {
+            reason_code,
+            buy,
+            score,
+            ..
+        } = &rows[0].kind
+        else {
+            unreachable!("filtered to decision rows")
+        };
+        assert_eq!(reason_code, "SCORER_TIMEOUT");
+        assert!(!*buy, "a timeout must not buy");
+        assert!(
+            score.is_none(),
+            "a timeout is not a score of zero: {score:?}"
+        );
+
+        // Recorded, and replayable: the reason code is in the audit trail too.
+        assert_eq!(decision_codes(&engine), vec!["SCORER_TIMEOUT".to_string()]);
+        assert!(order_ids(&engine).is_empty(), "no order was submitted");
+        assert_eq!(engine.open_positions(), 0);
+    }
+
+    /// AC3's other half: an erroring backend is a NO-BUY carrying SCORER_ERROR.
+    #[tokio::test]
+    async fn a_scorer_error_fails_closed_to_no_buy() {
+        let mut engine = Engine::new(tradable_config()).with_scorer(Arc::new(FailingScorer));
+        let symbol = Symbol("NOVO-B");
+        let rows = publish_one_event(
+            &mut engine,
+            entry_event(Uuid::new_v4(), symbol),
+            entry_quote(symbol, 90.0),
+        )
+        .await;
+
+        let EngineEventKind::Decision {
+            reason_code,
+            buy,
+            score,
+            ..
+        } = &rows[0].kind
+        else {
+            unreachable!("filtered to decision rows")
+        };
+        assert_eq!(reason_code, "SCORER_ERROR");
+        assert!(!*buy, "an erroring backend must not buy");
+        assert!(score.is_none());
+        assert_eq!(decision_codes(&engine), vec!["SCORER_ERROR".to_string()]);
+        assert!(order_ids(&engine).is_empty());
+    }
+
+    /// AC4: the hard gates run before the scorer, and the scorer cannot
+    /// override them.
+    ///
+    /// Both halves are asserted because they are different claims. An event the
+    /// gates refuse never reaches a backend at all — the counter records zero
+    /// calls and the decision keeps the gate's own reason code. And an event
+    /// that passes the decision gates but fails a *submission* gate still buys
+    /// nothing: no score is an input to `plan_buy`, so a confident score cannot
+    /// talk the pre-trade policy into an order.
+    #[tokio::test]
+    async fn the_gates_run_before_the_scorer_and_it_cannot_override_them() {
+        let scorer = Arc::new(CountingScorer::default());
+        let mut engine = Engine::new(tradable_config()).with_scorer(scorer.clone());
+        let symbol = Symbol("NOVO-B");
+
+        // Half one: the evaluator refuses the event, so nothing is scored.
+        let mut weak = entry_event(Uuid::new_v4(), symbol);
+        weak.sentiment = Sentiment::Neutral;
+        weak.sentiment_score = 0.0;
+        publish_one_event(&mut engine, weak, entry_quote(symbol, 90.0)).await;
+
+        assert_eq!(
+            scorer.calls(),
+            0,
+            "an event the gates refused must never reach the scorer"
+        );
+        assert_eq!(
+            decision_codes(&engine),
+            vec!["SENTIMENT_TOO_WEAK".to_string()],
+            "the decision keeps the gate's own reason"
+        );
+
+        // Half two: the event passes the decision gates and *is* scored, but the
+        // quote is ten seconds stale, so the pre-trade gate refuses the order.
+        // A score that could override a gate would buy here.
+        let mut stale = entry_quote(symbol, 90.0);
+        stale.timestamp = chrono::Utc::now() - chrono::Duration::seconds(10);
+        let rows = publish_one_event(&mut engine, entry_event(Uuid::new_v4(), symbol), stale).await;
+
+        assert_eq!(scorer.calls(), 1, "the event did reach the scorer");
+        assert_eq!(
+            decision_codes(&engine),
+            vec!["SENTIMENT_TOO_WEAK".to_string(), "SIGNAL_OK".to_string()],
+            "the decision gates passed, so the decision is still a buy"
+        );
+        assert!(
+            rows[0].score().is_some(),
+            "the score was produced and published"
+        );
+        assert!(
+            order_ids(&engine).is_empty(),
+            "the pre-trade gate refused the order regardless of the score"
+        );
+        assert_eq!(engine.open_positions(), 0);
+    }
+
+    /// AC5: the bridge costs nothing on the order path.
+    ///
+    /// The scorer and the publisher sit on the *decision* half of an event (see
+    /// `process_news_event`), so the order path — sizing, dispatch, ack, fill —
+    /// and the exit path must be exactly as expensive as they were before it.
+    /// The two costs the criterion names are measured differently, because only
+    /// one of them is countable here:
+    ///
+    /// - **No scorer work.** A counting backend is called once per scored event,
+    ///   and not at all by the exit path: an extra call there would be the
+    ///   bridge having leaked onto the order path.
+    /// - **No allocation.** A counting allocator pins `plan_buy`'s allocation
+    ///   count. The number is what that path already spent before SS-71
+    ///   (`triggered_by` is a `String`, and it is pre-existing), and what the pin
+    ///   guards is that the bridge added none of its own — a `ScoreRequest` is
+    ///   strings by contract, so one of those landing here would move the count.
+    ///
+    /// The clock half is structural rather than counted: the engine reads
+    /// `Mono::now()` with no seam to count through, and what the code does is
+    /// reuse the read the metric already took (see the measurement note in
+    /// `process_news_event`) rather than add one.
+    #[tokio::test]
+    async fn the_bridge_costs_nothing_on_the_order_path() {
+        let scorer = Arc::new(CountingScorer::default());
+        let symbol = Symbol("NOVO-B");
+
+        // A zero holding target makes the position's deadline already past when
+        // the fill lands, so the exit sweep has real work to do in this session.
+        let mut config = tradable_config();
+        config.risk.max_holding_secs = 0;
+        let mut engine = Engine::new(config).with_scorer(scorer.clone());
+        let rows = publish_one_event(
+            &mut engine,
+            entry_event(Uuid::new_v4(), symbol),
+            entry_quote(symbol, 90.0),
+        )
+        .await;
+
+        // One scored event, one scorer call, one decision row, and the order path ran.
+        assert_eq!(scorer.calls(), 1, "one event, one score");
+        assert_eq!(rows.len(), 1, "one decision row");
+        assert!(!order_ids(&engine).is_empty(), "the order path still runs");
+
+        // The exit path, driven directly on whatever position survived. Whether
+        // the session already swept it or not, the scorer must not hear about it.
+        if let Some(position) = engine.positions.get(symbol).cloned() {
+            engine.attach_execution(8).await;
+            engine
+                .consider_exits(&entry_event(Uuid::new_v4(), symbol), Some(&position))
+                .await;
+        }
+        assert_eq!(
+            scorer.calls(),
+            1,
+            "the exit path must not score: the bridge stays off the order path"
+        );
+
+        // The allocation half, on a fresh engine so the session above does not
+        // colour the count.
+        let mut fresh = Engine::new(tradable_config()).with_scorer(scorer.clone());
+        let event = entry_event(Uuid::new_v4(), symbol);
+        let quote = entry_quote(symbol, 90.0);
+        let before = allocations();
+        let intent = fresh.plan_buy(&event, Some(&quote), 100);
+        let allocated = allocations().saturating_sub(before);
+
+        assert!(intent.is_some(), "the order path must still size an order");
+        assert_eq!(
+            allocated, 1,
+            "the order path must not have grown: {allocated} allocations"
+        );
+    }
+
+    /// The scoring seam reads the headline and the first sentence, never the rest
+    /// of an article (addendum 2 §2.3).
+    #[test]
+    fn the_scorer_reads_only_the_first_sentence() {
+        assert_eq!(
+            first_sentence("Adjusted EPS rose 12% year on year."),
+            "Adjusted EPS rose 12% year on year"
+        );
+        assert_eq!(
+            first_sentence("Revenue beat. Margins narrowed."),
+            "Revenue beat",
+            "the sentence ends at the terminator"
+        );
+        assert_eq!(
+            first_sentence("Margins narrowed!"),
+            "Margins narrowed",
+            "`!` is a terminator too"
+        );
+        assert_eq!(
+            first_sentence("Revenue beat.  "),
+            "Revenue beat",
+            "trailing whitespace is trimmed"
+        );
+        assert_eq!(
+            first_sentence("no terminator at all"),
+            "no terminator at all",
+            "a body with no terminator is returned whole"
+        );
+        assert_eq!(first_sentence(""), "");
+    }
+
+    /// A counting allocator, so AC5's "no allocation" is a number rather than a
+    /// promise.
+    ///
+    /// **Counted per thread, not per process.** The test suite runs in parallel,
+    /// and a process-wide counter would be moved by other tests' allocations
+    /// while this one measured its own — a flaky assertion, and a flaky
+    /// assertion is worse than none. `plan_buy` is synchronous, so every
+    /// allocation it makes happens on the calling thread, and a thread-local
+    /// counter sees exactly those.
+    #[derive(Debug)]
+    struct CountingAlloc;
+
+    thread_local! {
+        /// Allocations this thread has made. `const` init, so reading it does not
+        /// itself allocate.
+        static THREAD_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Count one allocation for the current thread.
+    ///
+    /// `try_with` because a thread that is being torn down reports an error
+    /// here, and an uncounted allocation during teardown beats a panic inside
+    /// the allocator.
+    fn count_allocation() {
+        let _ = THREAD_ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            // SAFETY: the layout is the caller's, forwarded unchanged.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the pointer and layout are the ones `alloc` handed out.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count_allocation();
+            // SAFETY: the pointer, layout and new size are the caller's.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count_allocation();
+            // SAFETY: the layout is the caller's, forwarded unchanged.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+    /// How many allocations this thread has made.
+    fn allocations() -> usize {
+        THREAD_ALLOCATIONS.with(std::cell::Cell::get)
     }
 }
