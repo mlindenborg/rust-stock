@@ -577,6 +577,47 @@ though it were something.
 the guarantee is the server's and not the page's. SS-43's route enumeration
 still passes — adding routes did not disturb the ones beside them.
 
+## The nightly ingestion (SS-67, ticket D1)
+
+One command, no daemon:
+
+```bash
+# Fetch new documents, archive them, rebuild the briefings of the
+# instruments that gained one, swap the snapshot.
+cargo run --release -- --ingest
+
+# Rebuild everything instead of only what is new (first run, or after a
+# shape change).
+cargo run --release -- --ingest --ingest-full
+
+# Pretend it is a different instant, so the market-hours guard permits.
+cargo run --release -- --ingest --ingest-now 2026-12-20T02:00:00Z
+```
+
+**Idempotent by construction.** The archive dedups on ingest, and the set of
+instruments to rebuild is *derived* — "the ones that gained a document in this
+run" — rather than remembered in a cursor. A second run with nothing new does
+nothing and exits **zero**: an idle night is a healthy night, not a failure.
+
+**The exit code is the contract.** Non-zero only when a step genuinely failed.
+That is what `deploy/ingest-nightly.timer` and `ingest-preopen.timer` route to
+`OnFailure=`, and what a cron mail reads. Both timers run the same command,
+because the idempotence is what lets one entry point serve both.
+
+**A failed run leaves the previous briefing generation live.** Nothing is
+swapped unless the build succeeded outright, so the engine keeps scoring on
+yesterday's data rather than stopping. Staleness is a separate, explicit
+concern — SS-49 owns it.
+
+**The GPU guard refuses rather than schedules.** The crunch will not start
+inside the configured venue session, because the scorer shares this GPU. The
+timer only decides when to try; the guard decides whether the try proceeds.
+
+`--ingest-now` is not a debug knob. The guard makes the only runnable instant
+one *outside* the session, so without an override the success path after the
+guard could never be exercised on a machine that is awake during market hours —
+which is every machine this will run on.
+
 ## Audit and latency instrumentation
 
 ### What the audit store is, and is not

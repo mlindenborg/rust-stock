@@ -1,0 +1,36 @@
+[Unit]
+Description=Rust News Trading POC — nightly document ingestion (SS-67/D1)
+After=network-online.target chrony.service
+Wants=network-online.target
+# The nightly run shares a GPU with the scorer, so it must not overlap the
+# session. Leaving this unit disabled by default is deliberate: it starts
+# nothing until an operator has confirmed the always-on host (decision O3).
+After=meal-open-guard.timer
+
+[Service]
+Type=oneshot
+User=trader
+Group=trader
+WorkingDirectory=/opt/rust-news-trading-poc
+Environment=RUST_LOG=info
+Environment=TZ=UTC
+
+# One pass, then exit. Idempotent: a second run with no new documents does
+# nothing and exits zero, so a retry is safe.
+ExecStart=/opt/rust-news-trading-poc/rust-news-trading-poc --ingest
+
+# A non-zero exit is the alert: it routes to OnFailure= below, and to a cron
+# mail if this is run from cron instead.
+Restart=no
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rust-news-ingest
+
+# A failed nightly leaves the previous briefing generation live (SS-67), so the
+# engine keeps scoring on yesterday's data rather than stopping. Alerting is
+# therefore important but not a trading emergency.
+OnFailure=alert-ingest-failure@%n.service
+
+[Install]
+WantedBy=multi-user.target

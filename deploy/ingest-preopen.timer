@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the pre-open ingestion for overnight announcements (SS-67/D1)
+
+[Timer]
+# 01:30 UTC on weekdays: the 30-minute margin before a Nordic open means this
+# must be done by roughly 07:00 CET, and 01:30 leaves room for the whole fetch
+# rather than cutting it off.
+OnCalendar=Mon-Fri *-*-* 01:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
