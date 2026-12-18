@@ -629,6 +629,44 @@ one *outside* the session, so without an override the success path after the
 guard could never be exercised on a machine that is awake during market hours —
 which is every machine this will run on.
 
+## The scoring playground (SS-41, ticket W5)
+
+Type a prompt, get the score, the decision and the time it took.
+
+```rust
+let request = PlaygroundRequest {
+    headline: "Novo Nordisk beats earnings expectations".into(),
+    lead_text: "Raised full-year guidance.".into(),
+    instrument: "XCSE.NOVO-B".into(),
+    runs: 100,          // default; 1_000 is the ceiling
+};
+
+let result = playground::run_once(&scorer, &evaluator, &request, instrument, hash, config).await?;
+let (stats, runs) = playground::run_n_times(&scorer, &evaluator, &request, instrument, hash, config).await?;
+
+println!("{}", result.timing.total_ms());          // the sum of its parts
+println!("{:?}", stats.histogram);                  // eight buckets over the range
+```
+
+**The playground runs the engine's own backend**, not a copy of it: the
+`Scorer` and `StageConfig` are the values `Engine::run` builds from `[scorer]`,
+so the timing reported is the timing the engine would see. That is AC2, and it
+is asserted by a test that drives both paths and compares their totals — not by
+a comment. Adding unmeasured work to the playground fails it.
+
+**The gates run before the scorer**, exactly as the engine runs them (invariant
+4). A playground that scored first and asked about gates afterwards would show
+a decision the engine could never reach.
+
+**Timing is three numbers, not one.** Queue-and-inference and decision are
+measured separately, and the total is their sum — so a caller cannot be shown a
+total its components do not add up to. The browser round trip is deliberately
+excluded: a page that folded network time into the decision would be reporting
+the network as part of it, which is the confusion this page exists to remove.
+
+**One backend, and the page says so.** The side-by-side layout arrives when a
+second backend exists; that is the ticket's own condition, not a shortcut.
+
 ## Audit and latency instrumentation
 
 ### What the audit store is, and is not

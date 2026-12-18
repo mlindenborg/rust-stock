@@ -55,6 +55,7 @@ pub mod ingest;
 pub mod labels;
 pub mod model;
 pub mod persistence;
+pub mod playground;
 pub mod positions;
 pub mod promotion;
 pub mod publish;
