@@ -63,6 +63,7 @@ pub mod sandbox;
 pub mod scoring;
 /// One-shot demo run mode and its session report (SS-20).
 pub mod sim;
+pub mod sources;
 pub mod strategy;
 pub mod telemetry;
 pub mod training;

@@ -1,0 +1,113 @@
+# Document source registry (story SS-65 / D2).
+#
+# Which Nordic document sources exist, and what their terms allow. Nothing can
+# be stored or displayed until that is answered: SEC EDGAR does not apply to
+# Nordic companies, and the announcement feed SS-2 settled is a *trigger* feed
+# for news, not the answer to where filings, reports and press releases come
+# from. This file is the answer, and it is the gate SS-66 (raw document
+# archive) and SS-67 (nightly ingestion) both depend on.
+#
+# ## Provenance is mandatory (AC2)
+#
+# Every row carries a terms verdict with an approver and a date. `src/sources/`
+# refuses any use of a source whose verdict is missing or unapproved, and
+# `AppConfig::validate` refuses to start on such a row, so the absence of an
+# approver is a startup failure rather than a warning nobody reads.
+#
+# ## At most two sources to start (the ticket)
+#
+# The primary announcement feed from SS-2, and one source for company reports.
+# A general crawler is explicitly out of scope: one registered source at a
+# time, each with a recorded verdict.
+#
+# ## Coverage claim (AC1)
+#
+# Each of the 43 instruments in config/instruments.toml maps to at least one
+# source that may be stored, or is listed as uncovered in docs/sources.md.
+# `covers` lists the tickers a source reaches. The coverage report counts
+# whole-word matches, so a ticker that merely appears inside a longer word does
+# not count as coverage.
+#
+# ## Open decision (O1)
+#
+# Which Nordic document sources are approved, and what do their terms allow
+# (store, display, model training)? That is still open. It is answered here
+# only as far as it can be answered honestly today: the announcement feed
+# carries the full verdict SS-2 settled, and the company-report source carries a
+# display-only verdict, because citing a filing is the one use that does not
+# require redistribution rights. Storing or training on company reports is
+# refused until O1 closes.
+
+# ---------------------------------------------------------------------------
+# Source 1: the primary announcement feed (SS-2).
+#
+# The exchange/newswire channel for Nordic issuers: the least-processed
+# announcement path available to them, which is what ADR 001 §3.2 asks the
+# trigger to fire on. Its reach is structural rather than vendor-specific --
+# all 43 instruments are listed on XCSE, XSTO, XHEL or XICE, and those venues
+# distribute their own issuers' announcements -- so the tickers below are the
+# universe in config/instruments.toml, not a vendor coverage claim.
+#
+# D2 (which provider carries the feed) is still PROPOSAL - awaiting sign-off in
+# ADR 001, so the url below is a placeholder. Changing the provider does not
+# change the reach, so it does not change this row's coverage claim either.
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "announcements"
+name = "Nordic announcement feed (SS-2 trigger provider)"
+covers = """
+NOVO-B DSV NSIS-B VWS ORSTED CARL-B COLO-B GMAB DANSKE MAERSK-B TRYG PNDORA NETC
+VOLV-B ERIC-B SEB-A SWED-A SHB-A EQT INVE-B ATCO-A ASSA-B SAND EVO HM-B SECU-B TELIA
+NESTE NOKIA SAMPO UPM FORTUM STERV METSO KNEBV WRT1V TIETO KEMIRA VALMT ELISA
+ARION ISB SIMINN
+"""
+method = "api"
+url = "https://api.example.com/v1/announcements"
+paid = false
+rate_limit_per_minute = 60
+robots_allowed = true
+timestamp_precision = "minute"
+
+[sources.verdict]
+permits = ["store", "display", "train"]
+approver = "ML"
+approved_at = "2026-12-13"
+notes = "Primary trigger feed settled by SS-2. Store: the raw document archive (SS-66) keeps the unmodified announcement. Display: the company page cites it. Train: ADR 001 §3.2 item 4 puts confirming feeds in the offline-label path, which is training use. Re-check when the provider contract is signed."
+
+# ---------------------------------------------------------------------------
+# Source 2: company reports (proposal, O1 open).
+#
+# Annual, interim and quarterly reports for the same universe. The provider is
+# not chosen yet, which is what O1 is for, so the url is a placeholder and the
+# verdict is deliberately the narrowest one that is still useful.
+#
+# Display only. Citing a filing on the company page needs no redistribution
+# right; keeping a copy in the archive does, and training on it does. Both are
+# refused until the terms verdict exists, so this row is the one that proves an
+# unapproved *use* is refused rather than defaulted -- SS-67 will hit that
+# refusal against real config rather than against a test fixture.
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "company-reports"
+name = "Nordic company reports (proposal, O1 open)"
+covers = """
+NOVO-B DSV NSIS-B VWS ORSTED CARL-B COLO-B GMAB DANSKE MAERSK-B TRYG PNDORA NETC
+VOLV-B ERIC-B SEB-A SWED-A SHB-A EQT INVE-B ATCO-A ASSA-B SAND EVO HM-B SECU-B TELIA
+NESTE NOKIA SAMPO UPM FORTUM STERV METSO KNEBV WRT1V TIETO KEMIRA VALMT ELISA
+ARION ISB SIMINN
+"""
+method = "rss"
+url = "https://example.test/nordic-company-reports/rss"
+paid = false
+rate_limit_per_minute = 30
+robots_allowed = true
+cost_note = "Not yet decided; O1 is open. A paid source with no cost note on record is refused by the registry."
+timestamp_precision = "hour"
+
+[sources.verdict]
+permits = ["display"]
+approver = "ML"
+approved_at = "2026-12-18"
+notes = "Proposal only, pending O1. Display is permitted so the company page can cite a filing. Store and train are refused: both need rights the terms verdict does not yet grant. This is the row that exercises the refusal path in shipped config."
