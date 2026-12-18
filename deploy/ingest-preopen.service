@@ -1,0 +1,28 @@
+[Unit]
+Description=Rust News Trading POC — pre-open ingestion for overnight announcements (SS-67/D1)
+After=network-online.target chrony.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=trader
+Group=trader
+WorkingDirectory=/opt/rust-news-trading-poc
+Environment=RUST_LOG=info
+Environment=TZ=UTC
+
+# The short run: overnight announcements, before the open. The same command as
+# the nightly run — idempotence is what lets the same entry point serve both.
+ExecStart=/opt/rust-news-trading-poc/rust-news-trading-poc --ingest
+
+Restart=no
+# Shorter than the nightly: this one has to finish before the open.
+TimeoutStartSec=900
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rust-news-ingest-preopen
+
+OnFailure=alert-ingest-failure@%n.service
+
+[Install]
+WantedBy=multi-user.target

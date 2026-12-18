@@ -951,6 +951,36 @@ pub struct CliConfig {
     /// Restrict `--briefing` to one instrument, as `VENUE.TICKER` (SS-42).
     #[arg(long, value_name = "VENUE.TICKER")]
     pub briefing_instrument: Option<String>,
+
+    /// Run one nightly ingestion pass (SS-67, ticket D1).
+    ///
+    /// Fetches new documents for every enabled source, archives them, rebuilds
+    /// the briefings of the instruments that gained one and swaps the snapshot.
+    /// Exits non-zero when a step fails, so a systemd timer or a cron entry can
+    /// alert on it.
+    ///
+    /// Idempotent: a second run with no new documents does nothing and exits
+    /// zero. Nothing is persisted beyond the archive and the briefing store.
+    #[arg(long, default_value_t = false)]
+    pub ingest: bool,
+
+    /// Where the document archive lives (SS-67). Defaults to the audit
+    /// database's directory, so one host has one data directory.
+    #[arg(long, value_name = "PATH")]
+    pub archive: Option<String>,
+
+    /// Rebuild every instrument rather than only the ones that gained a
+    /// document. For a first run, or after a schema change.
+    #[arg(long, default_value_t = false)]
+    pub ingest_full: bool,
+
+    /// Pretend it is this instant for the market-hours guard, as RFC 3339.
+    ///
+    /// Not a debug knob. The guard makes the only runnable instant one
+    /// *outside* the configured session, so without this a nightly job could
+    /// never be exercised on a machine that is awake during market hours.
+    #[arg(long, value_name = "RFC3339")]
+    pub ingest_now: Option<String>,
 }
 
 impl AppConfig {

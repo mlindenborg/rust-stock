@@ -1,0 +1,15 @@
+[Unit]
+Description=Run the nightly document ingestion (SS-67/D1)
+
+[Timer]
+# 03:00 UTC: after the Nordic close, and comfortably before the pre-open run.
+# The crunch refuses to start inside the configured session anyway, so the
+# guard is the real bound; this only decides when to try.
+OnCalendar=*-*-* 03:00:00 UTC
+
+# A missed run (host asleep, which is the whole of decision O3) runs at the
+# next opportunity rather than being skipped silently.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

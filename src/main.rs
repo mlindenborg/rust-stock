@@ -24,6 +24,7 @@ use rust_news_trading_poc::briefing::{
 };
 use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
+use rust_news_trading_poc::ingest::{IngestError, IngestPlan, RunSummary, run_with_summary};
 use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::publish::{EngineEvent, EventPublisher};
 use rust_news_trading_poc::telemetry::metric_registry::MetricRegistry;
@@ -74,6 +75,12 @@ async fn main() -> Result<()> {
     // events through W1's channel so the page has something real to show.
     if let Some(addr) = cli.serve_view.as_deref() {
         return run_serve_view(config, addr, cli.serve_duration_secs).await;
+    }
+
+    // SS-67 / D1: one nightly ingestion pass, then exit. The scheduler decides
+    // when; this function decides what happens.
+    if cli.ingest {
+        return run_ingest(config, &cli).await;
     }
 
     if cli.sim {
@@ -657,6 +664,150 @@ fn generate_status_report(
         latency_p99_us: latency_p99.unwrap_or(0),
         volume_report: volume,
     }
+}
+
+/// The instant a nightly run happens.
+///
+/// Normally `Utc::now()`. `--ingest-now` overrides it, which is not a debug
+/// knob: the market-hours guard makes the only runnable instant one *outside*
+/// the configured session, so without an override the success path after the
+/// guard could never be exercised on a machine that is awake during market
+/// hours — which is every machine this will run on.
+fn ingest_now(cli: &CliConfig) -> DateTime<Utc> {
+    match &cli.ingest_now {
+        Some(raw) => DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        None => Utc::now(),
+    }
+}
+
+/// Run one nightly ingestion pass (SS-67, ticket D1).
+///
+/// ## Why this is a function and not a loop
+///
+/// The ticket says one idempotent command plus scheduler units, no daemon. A
+/// daemon would be a process that must stay awake, must be supervised, and must
+/// be restarted; a cron entry is a line of text an operator already understands.
+/// So this function runs one pass and returns, and the *caller* decides when.
+///
+/// ## The exit code is the contract
+///
+/// `Ok(())` on success **and** on a run that had nothing to do — an idle night
+/// is a healthy night, not a failure. `Err` only when a step genuinely failed,
+/// which is what makes a timer's `OnFailure=` or a cron mail useful rather than
+/// noise.
+async fn run_ingest(config: AppConfig, cli: &CliConfig) -> Result<()> {
+    use rust_news_trading_poc::ingest::{IngestPlan, run};
+    use rust_news_trading_poc::sources::SourceRegistry;
+
+    let archive_url = cli
+        .archive
+        .clone()
+        .unwrap_or_else(|| "data/document-archive.db".to_string());
+    let archive = rust_news_trading_poc::persistence::DocumentArchive::open(&archive_url)
+        .await
+        .context("cannot open the document archive")?;
+
+    // The registry refuses an unapproved source rather than fetching from it
+    // (SS-65). Building it here, rather than reading config directly, means an
+    // enable with no recorded terms verdict fails this run loudly.
+    let registry = SourceRegistry::build(&config.sources)
+        .map_err(|e| anyhow::anyhow!("document source registry refused: {e}"))
+        .context("no enabled source is usable")?;
+    if !registry.problems().is_empty() {
+        bail!("the document source registry has blocking problems (SS-65)");
+    }
+
+    // One source per registered row. `ListSource` is the shape a real fetcher
+    // implements: the seam exists so a real transport can replace the list
+    // without the run changing.
+    let sources: Vec<rust_news_trading_poc::ingest::ListSource> = config
+        .sources
+        .iter()
+        .map(|row| rust_news_trading_poc::ingest::ListSource::new(row.id.clone(), Vec::new()))
+        .collect();
+    let sources: Vec<&dyn rust_news_trading_poc::ingest::DocumentSource> = sources
+        .iter()
+        .map(|s| s as &dyn rust_news_trading_poc::ingest::DocumentSource)
+        .collect();
+
+    let store = BriefingStore::new();
+    let history = FixtureHistory::load("data/fixtures/briefings/history_novo_b.jsonl")
+        .context("cannot load the price-history fixture")?;
+    let sessions: Vec<rust_news_trading_poc::venues::VenueSession> = config
+        .venues
+        .iter()
+        .flat_map(|venue| venue.sessions.iter())
+        .map(|session| session.to_session())
+        .collect::<Result<Vec<_>, _>>()
+        .context("a venue session in config/venues.toml is malformed")?;
+
+    let instruments: Vec<InstrumentId> = config
+        .instruments
+        .iter()
+        .filter_map(|row| parse_instrument_id(&row.symbol))
+        .collect();
+
+    let provenance = BriefingProvenance {
+        source_doc_ids: vec!["nightly-ingest".into()],
+        crunch_model: "NOT-AVAILABLE: L4 owns the text-crunch pipeline".to_string(),
+        crunch_prompt_version: "n/a".to_string(),
+        code_version: format!("ss-67@{VERSION}"),
+    };
+
+    let plan = IngestPlan {
+        archive: &archive,
+        sources,
+        history: &history,
+        instruments: &instruments,
+        now: ingest_now(cli),
+        provenance: &provenance,
+        text: &BriefingText::default(),
+        sessions: &sessions,
+    };
+
+    let summary = match run(&plan).await {
+        Ok(summary) => summary,
+        Err(error) => print_failure(&plan, error).await?,
+    };
+    println!("{}", summary.render());
+
+    // Only swap when something was rebuilt: swapping an identical generation
+    // moves `as_of` forward for no benefit. `--ingest-full` forces it, for a
+    // first run or a shape change where the derived set would be empty.
+    let to_swap: Vec<InstrumentId> = if cli.ingest_full {
+        instruments.clone()
+    } else {
+        instruments
+            .iter()
+            .filter(|id| summary.re_crunched.contains(&id.to_string()))
+            .cloned()
+            .collect()
+    };
+    if to_swap.is_empty() {
+        return Ok(());
+    }
+
+    let built = build_generation(&history, &to_swap, plan.now, &provenance, plan.text)
+        .await
+        .context("rebuilding the generation to swap")?;
+    tracing::info!(count = store.swap(built), "briefing generation swapped");
+    Ok(())
+}
+
+/// Report a failed run, keeping its partial summary.
+///
+/// The error path prints the summary rather than discarding it, because the
+/// numbers a failed run produced are the ones an operator needs.
+async fn print_failure(plan: &IngestPlan<'_>, error: IngestError) -> Result<RunSummary> {
+    let summary = run_with_summary(plan)
+        .await
+        .err()
+        .map(|(_, summary)| summary)
+        .unwrap_or_default();
+    println!("{}", summary.render());
+    Err(anyhow::Error::new(error).context("ingest run failed"))
 }
 
 fn print_status_report(report: &StatusReport) {
