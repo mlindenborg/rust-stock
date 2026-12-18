@@ -98,6 +98,14 @@ name = "capture_latency"
 path = "benches/capture_latency.rs"
 harness = false
 
+# SS-44 (T18): interning lookup cost, with a counting allocator around the
+# measured region. Asserts zero allocations and p99 < 1 us at 2,000 instruments,
+# so the acceptance criterion is enforced rather than reported.
+[[bench]]
+name = "instrument_interning"
+path = "benches/instrument_interning.rs"
+harness = false
+
 # Gate the whole thing. `unused_crate_dependencies` is allow-by-default in rustc,
 # so an "allow" entry here changes nothing; these are set to deny so CI's
 # `clippy -D warnings` fails the build on a dependency nobody uses. This is the

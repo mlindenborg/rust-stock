@@ -27,8 +27,6 @@
 //! single place that knows the assignment; putting it on `Symbol` would make
 //! `Symbol` depend on config it does not own.
 
-use std::collections::HashMap;
-
 use crate::venues::VenueMic as Mic;
 
 /// A dense, comparable handle for one instrument.
@@ -67,8 +65,26 @@ pub struct SymbolEntry {
 #[derive(Clone, Debug)]
 pub struct SymbolTable {
     entries: Vec<SymbolEntry>,
-    /// Ticker text (already uppercased) to id.
-    by_ticker: HashMap<String, SymbolId>,
+    /// Lookup index: ticker text to id, ordered case-insensitively so the
+    /// comparison a binary search makes agrees with the order the keys were
+    /// sorted in.
+    ///
+    /// A `Vec` and binary search, not a `HashMap`, on purpose. The resolver's
+    /// job is to map a **provider** symbol to an id, and provider symbols arrive
+    /// in whatever case the source used. A `HashMap<String, _>` needs a
+    /// normalised `&str` to look up with, which means allocating on every call —
+    /// which is exactly what the original draft did, and what made "zero
+    /// allocation" unreachable. Binary search over a sorted index compares
+    /// without allocating, whatever case the input arrives in.
+    lookup: Vec<(&'static str, SymbolId)>,
+}
+
+/// Case-insensitive, whitespace-insensitive ordering of two tickers.
+///
+/// Bytewise over ASCII-lowercased bytes: no allocation, and it agrees with the
+/// case-insensitive equality `resolve` needs, so a sorted index stays searchable.
+fn ci_key(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.trim().bytes().map(|b| b.to_ascii_lowercase())
 }
 
 impl SymbolTable {
@@ -81,43 +97,66 @@ impl SymbolTable {
     #[must_use]
     pub fn build(rows: &[(String, Mic)]) -> (Self, Vec<String>) {
         let mut entries = Vec::with_capacity(rows.len());
-        let mut by_ticker: HashMap<String, SymbolId> = HashMap::with_capacity(rows.len());
+        let mut lookup: Vec<(&'static str, SymbolId)> = Vec::with_capacity(rows.len());
         let mut duplicates = Vec::new();
 
         for (ticker, venue_mic) in rows {
-            let key = ticker.trim().to_ascii_uppercase();
+            let key = ticker.trim();
             if key.is_empty() {
                 continue;
             }
-            if by_ticker.contains_key(&key) {
-                duplicates.push(key);
+            // Already interned, once the case is ignored? That is the duplicate
+            // case: two rows for one instrument under one name.
+            if lookup
+                .binary_search_by(|(k, _)| ci_key(k).cmp(ci_key(key)))
+                .is_ok()
+            {
+                duplicates.push(key.to_ascii_uppercase());
                 continue;
             }
             // Leaked once, at startup, so the entry can hold a `&'static str`
             // without making the caller keep the config alive.
-            let ticker: &'static str = Box::leak(key.clone().into_boxed_str());
+            let interned: &'static str = Box::leak(key.to_string().into_boxed_str());
             let id = SymbolId(u32::try_from(entries.len()).unwrap_or(u32::MAX));
             entries.push(SymbolEntry {
                 id,
-                ticker,
+                ticker: interned,
                 venue_mic: venue_mic.clone(),
             });
-            by_ticker.insert(key, id);
+            lookup.push((interned, id));
         }
 
-        (Self { entries, by_ticker }, duplicates)
+        // Sorted at build time, so a lookup is a search and never a scan.
+        lookup.sort_by(|(a, _), (b, _)| ci_key(a).cmp(ci_key(b)));
+
+        (Self { entries, lookup }, duplicates)
     }
 
     /// Resolve a ticker, tolerating case and surrounding whitespace.
     ///
-    /// The key is stored uppercased at build time, so the input must be
-    /// normalised the same way here. Trimming without uppercasing is how the
-    /// first draft of this failed: `" novo-b "` resolved but `"novo-b"` did not.
+    /// Allocation-free by construction: the comparison is bytewise over
+    /// ASCII-lowercased bytes, so a provider symbol in lower, upper or mixed case
+    /// resolves without allocating anything. The first draft of this called
+    /// `to_ascii_uppercase()` on the input and allocated a `String` per lookup.
     #[must_use]
     pub fn resolve(&self, ticker: &str) -> Option<SymbolId> {
-        self.by_ticker
-            .get(ticker.trim().to_ascii_uppercase().as_str())
-            .copied()
+        // Hand-rolled rather than `slice::binary_search_by`: the comparator yields
+        // an iterator, and a closure cannot hand that iterator to every
+        // comparison without taking it by value. Re-deriving it per comparison
+        // costs two walks over a few bytes and allocates nothing, which is the
+        // property this whole type exists to guarantee.
+        let mut lo = 0usize;
+        let mut hi = self.lookup.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (key, id) = self.lookup[mid];
+            match ci_key(key).cmp(ci_key(ticker)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(id),
+            }
+        }
+        None
     }
 
     /// The entry for an id, or `None` when the id was never assigned.
@@ -222,5 +261,50 @@ mod tests {
 
         assert!(table.entry(SymbolId(99)).is_none());
         assert_eq!(table.entries().len(), 1);
+    }
+
+    /// Every entry of a large table resolves, in the case a provider sends.
+    ///
+    /// This is the one that protects the binary search. The lookup index is
+    /// sorted by a case-insensitive comparison, and a binary search over an
+    /// index sorted by a *different* comparison returns wrong answers rather
+    /// than failing loudly — so a test that resolves only two tickers would not
+    /// catch it, and this one walks the whole table in mixed case.
+    #[test]
+    fn a_large_table_resolves_every_entry_in_provider_case() {
+        let rows: Vec<(String, Mic)> = (0..500)
+            .map(|i| (format!("tick {i:04} b"), xcse()))
+            .collect();
+        let (table, duplicates) = SymbolTable::build(&rows);
+
+        assert!(duplicates.is_empty());
+        assert_eq!(table.len(), 500);
+
+        for i in 0..500 {
+            let expected = table
+                .resolve(&format!("tick {i:04} b"))
+                .expect("present in build order");
+            assert_eq!(expected.index(), i);
+
+            // Same instrument, in the three case/whitespace shapes a provider
+            // actually sends.
+            for shape in [
+                format!("  TICK {i:04} B "),
+                format!("tick {i:04} b"),
+                format!("TiCk {i:04} b"),
+            ] {
+                assert_eq!(
+                    table.resolve(&shape),
+                    Some(expected),
+                    "entry {i} must resolve whatever case it arrives in"
+                );
+            }
+        }
+
+        assert!(
+            table.resolve("tick 0500 b").is_none(),
+            "absent stays absent"
+        );
+        assert!(table.resolve("tick 000 b").is_none(), "no prefix match");
     }
 }
