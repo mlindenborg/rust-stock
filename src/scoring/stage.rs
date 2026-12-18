@@ -71,10 +71,15 @@ pub struct ScoringStage {
 
 impl ScoringStage {
     /// Start a stage with the given scorer.
+    ///
+    /// `?Sized` so the engine can hand it the `Arc<dyn Scorer>` its config
+    /// selection produced (SS-71): a backend chosen by config is a trait object,
+    /// not a concrete type, and requiring `Sized` here would force every caller
+    /// to know which backend it was given.
     #[must_use]
     pub fn start<S>(scorer: Arc<S>, config: StageConfig) -> Self
     where
-        S: Scorer + 'static,
+        S: Scorer + 'static + ?Sized,
     {
         let (tx, mut rx) = mpsc::channel::<ScoreJob>(config.depth.max(1));
 
@@ -111,7 +116,7 @@ impl ScoringStage {
 }
 
 /// Score one request, enforcing the deadline the stage was configured with.
-async fn score_one<S: Scorer>(
+async fn score_one<S: Scorer + ?Sized>(
     scorer: &S,
     request: &ScoreRequest,
     deadline: Duration,
