@@ -1026,7 +1026,8 @@ impl Engine {
         // worth more than the record, so the error is counted rather than
         // propagated. Synthetic events are never written to capture or the
         // durable audit (SS-75 AC4); they live in the in-memory event stream only.
-        let audit_result = (!synthetic).then(|| self.audit.record(AuditRecord::Event(event.clone())));
+        let audit_result =
+            (!synthetic).then(|| self.audit.record(AuditRecord::Event(event.clone())));
         if let Some(Err(err)) = audit_result {
             self.audit_failures += 1;
             tracing::error!(error = %err, "audit write failed for news event");

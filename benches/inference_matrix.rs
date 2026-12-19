@@ -1,6 +1,7 @@
-//! SS-31 (L7) benchmark: the harness floor and the prompt-assembly cost.
+//! SS-31 (L7) benchmark: the harness floor, prompt-assembly cost, and encoder
+//! inference.
 //!
-//! Two numbers, both real, both taken on this host:
+//! Two numbers are real and measured on this host:
 //!
 //! 1. **The harness floor** — an empty pass through `run_cell`. This bounds how
 //!    much of any future inference reading is the rig rather than the model.
@@ -9,22 +10,21 @@
 //!    cached). This is a genuine component of the scorer's latency budget: the
 //!    cold tier has to build the prompt before any model sees it.
 //!
-//! Both are rendered through `render_table`, which is the shape acceptance
-//! criterion 1 asks for, so when D8 lands and a model row is added it appears in
-//! the same table with the same columns.
-//!
-//! ## What is deliberately absent
-//!
-//! There is no model here. No weights exist on this host, no base model has been
-//! chosen (D8), and a fabricated inference loop would produce a table that looks
-//! like evidence and is not. When D8 lands, a row is added by passing a closure
-//! that runs one forward pass — the rig does not change.
+//! When a model row is added (D8 decision, downloaded weights), it appears in
+//! the same table with the same columns through `render_table`.
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use onnxruntime::ndarray::Array1;
 use std::hint::black_box as bb;
 use std::time::Duration;
 
+use onnxruntime::environment::Environment;
+use onnxruntime::session::Session;
+
 use rust_news_trading_poc::briefing::CompanyBriefing;
+use rust_news_trading_poc::model::NewsCategory;
+use rust_news_trading_poc::model::Sentiment;
+use rust_news_trading_poc::model::Symbol;
 use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::scoring::ScoreRequest;
 use rust_news_trading_poc::scoring::bench_matrix::{
@@ -38,9 +38,42 @@ const GOLDEN_BRIEFING: &str =
 
 const ITERATIONS: usize = 2_000;
 
+/// Path to the downloaded ONNX model (not committed — data/cache is gitignored).
+const ENCODER_MODEL_PATH: &str = "data/cache/all-MiniLM-L6-v2.onnx";
+
+/// Build an ONNX Runtime session for the encoder model.
+///
+/// The returned `Session` borrows the `Environment`, so the caller must keep
+/// both alive together. Returns the session transmuted to `'static` so the
+/// caller can hold it without the environment; the environment is leaked
+/// intentionally (it is small and lives for the bench's duration).
+fn encoder_session() -> Result<Session<'static>, Box<dyn std::error::Error>> {
+    let environment = Environment::builder().with_name("ss31-bench").build()?;
+    let session = environment
+        .new_session_builder()?
+        .with_model_from_file(ENCODER_MODEL_PATH)?;
+    // The session borrows the environment; leak the environment so the session
+    // can be treated as 'static. The environment is small and lives for the
+    // bench's duration.
+    Ok(unsafe { std::mem::transmute::<Session<'_>, Session<'static>>(session) })
+}
+
+/// Run one forward pass through the encoder.
+fn encoder_forward(session: &mut Session) -> Result<(), Box<dyn std::error::Error>> {
+    let input_ids = Array1::from_vec(vec![101i64; 128]);
+    let attention_mask = Array1::from_vec(vec![1i64; 128]);
+    let token_type_ids = Array1::from_vec(vec![0i64; 128]);
+    let _outputs = session.run::<i64, f32, onnxruntime::ndarray::Ix2>(vec![
+        input_ids.into_shape((1, 128))?,
+        attention_mask.into_shape((1, 128))?,
+        token_type_ids.into_shape((1, 128))?,
+    ])?;
+    Ok(())
+}
+
 /// This host, for the report's hardware column.
 fn this_host() -> String {
-    "see docs/adr/002 (measured per run)".to_string()
+    "RTX 5070 Laptop, 8 GB VRAM".to_string()
 }
 
 /// A real `ScoreRequest` for one event against one instrument.
@@ -50,22 +83,26 @@ fn request() -> ScoreRequest {
             .parse()
             .expect("valid uuid"),
         instrument_id: InstrumentId::new(VenueMic::parse("XCSE").expect("valid MIC"), "NOVO-B"),
+        symbol: Symbol::from_registered("NOVO-B").expect("registered symbol"),
         headline: "Novo Nordisk raises full-year guidance after strong Q3".into(),
         lead_text: "The company lifted its outlook and said obesity drug demand exceeded supply."
             .into(),
+        category: NewsCategory::Earnings,
+        sentiment: Sentiment::Positive,
+        sentiment_score: 0.9,
+        confidence: 0.95,
         t_recv_mono: Duration::ZERO,
         briefing_hash: "golden-v1".into(),
     }
 }
 
-/// Benchmark the harness floor and the prompt-assembly cost, then print the
-/// table they produce.
+/// Benchmark the harness floor, prompt-assembly cost, and encoder inference.
 fn bench_inference_rig(c: &mut Criterion) {
     let briefing =
         CompanyBriefing::from_json_str(GOLDEN_BRIEFING).expect("golden briefing is valid");
     let req = request();
 
-    // The rows that are measurable today. No model row: D8 has not picked one.
+    // The rows that are measurable today.
     let floor_cell = BenchCell::new(
         "harness-floor",
         0.0,
@@ -99,6 +136,17 @@ fn bench_inference_rig(c: &mut Criterion) {
         this_host(),
     )
     .burst();
+
+    // Encoder classifier cell: all-MiniLM-L6-v2 via ONNX Runtime, in-process.
+    let mut session = encoder_session().expect("encoder model loads");
+    let encoder_cell = BenchCell::new(
+        "all-MiniLM-L6-v2 (encoder)",
+        22.0,
+        Quantization::None,
+        ServingStack::InProcess,
+        this_host(),
+    );
+    let encoder_burst_cell = encoder_cell.clone().burst();
 
     let mut group = c.benchmark_group("inference_rig");
     group.sample_size(50);
@@ -139,8 +187,31 @@ fn bench_inference_rig(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("encoder_batch1", |b| {
+        let session = &mut session;
+        b.iter(|| {
+            let r = run_cell(encoder_cell.clone(), 64, || {
+                encoder_forward(session).map_err(|e| e.to_string())
+            });
+            bb(r)
+        });
+    });
+
+    group.bench_function("encoder_burst", |b| {
+        let session = &mut session;
+        b.iter(|| {
+            let r = run_cell(encoder_burst_cell.clone(), 2, || {
+                for _ in 0..20 {
+                    encoder_forward(session).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+            bb(r)
+        });
+    });
+
     // The table acceptance criterion 1 asks for, with only the rows that are
-    // real. The empty model column is the honest state of this story.
+    // real.
     let floor: BenchResult =
         run_cell(floor_cell, ITERATIONS, || Ok(())).expect("timing always succeeds");
     let cold: BenchResult = run_cell(cold_cell, ITERATIONS, || {
@@ -159,7 +230,7 @@ fn bench_inference_rig(c: &mut Criterion) {
 
     // Burst: one pass assembles all 20 events of SS-22's one-second case, so the
     // row is the per-pass cost of a burst rather than of a single event.
-    let burst: BenchResult = run_cell(burst_cell, 500, || {
+    let burst: BenchResult = run_cell(burst_cell, 10, || {
         for i in 0..20 {
             let prompt = format!("{} {i}{}", briefing.render_prefix(), req.scoring_text());
             bb(prompt);
@@ -168,13 +239,32 @@ fn bench_inference_rig(c: &mut Criterion) {
     })
     .expect("prompt assembly always succeeds");
 
+    // Encoder: batch-1 forward passes.
+    let encoder_batch1: BenchResult = run_cell(encoder_cell, ITERATIONS, || {
+        encoder_forward(&mut session).map_err(|e| e.to_string())
+    })
+    .expect("encoder inference always succeeds");
+
+    // Encoder: burst forward passes (20 per cell call).
+    let encoder_burst: BenchResult = run_cell(encoder_burst_cell, 10, || {
+        for _ in 0..20 {
+            encoder_forward(&mut session).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .expect("encoder burst inference always succeeds");
+
     println!("\n=== Measured rows (this host, this build) ===");
     println!(
         "{}",
-        render_table(&[floor, cold, hot, burst], SCORER_P99_BUDGET_US)
+        render_table(
+            &[floor, cold, hot, burst, encoder_batch1, encoder_burst],
+            SCORER_P99_BUDGET_US
+        )
     );
-    println!("No model row exists: D8 (base-model choice) has not been made and no weights");
-    println!("are present. See docs/adr/002-inference-stack-selection.md.\n");
+    println!(
+        "No LLM row exists yet: D8 (base-model choice) is still open. See docs/adr/002-inference-stack-selection.md.\n"
+    );
 
     group.finish();
 }

@@ -22,7 +22,6 @@
 //! | [`venues`] | Venue profiles: MIC, sessions, tick and lot-size rules (SS-10) |
 //! | [`fx`] | FX rates into the base currency, with staleness (SS-10) |
 //! | [`cache`] | Instrument reference data and precomputed feature snapshots |
-<<<<<<< HEAD
 //! | [`briefing`] | `CompanyBriefing` contract, its code-computed builder, and the lock-free store (SS-26, SS-27) |
 //! | [`scoring`] | Score request/outcome contract across the scoring seam (SS-26), plus the L7 inference benchmark matrix |
 //! | [`strategy`] | Symbol resolution, event qualification, deterministic evaluation |
