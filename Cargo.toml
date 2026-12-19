@@ -88,6 +88,11 @@ toml = "0.8"
 # profiles (SS-10, AC3). SS-6 deferred this dependency to the story that
 # needed it; this is that story.
 proptest = "1"
+# ONNX Runtime for the SS-31 (L7) inference benchmark. Only used by
+# benches/inference_matrix.rs; not part of the lib or bin.
+onnxruntime = "0.0.14"
+# ndarray for ONNX input tensors in the SS-31 benchmark.
+ndarray = "0.15"
 
 [[bin]]
 name = "rust-news-trading-poc"
@@ -96,6 +101,14 @@ path = "src/main.rs"
 [[bench]]
 name = "capture_latency"
 path = "benches/capture_latency.rs"
+harness = false
+
+# SS-31 (L7): the inference-benchmark rig. Measures the harness floor and the
+# real prompt-assembly cost. A model row is added here once D8 picks one; the
+# rig itself does not change.
+[[bench]]
+name = "inference_matrix"
+path = "benches/inference_matrix.rs"
 harness = false
 
 # Gate the whole thing. `unused_crate_dependencies` is allow-by-default in rustc,
