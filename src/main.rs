@@ -30,6 +30,8 @@ use rust_news_trading_poc::ingest::{IngestError, IngestPlan, RunSummary, run_wit
 use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::publish::EventPublisher;
 use rust_news_trading_poc::sandbox::SandboxPolicy;
+use rust_news_trading_poc::scoring::{RulesScorer, Scorer, StageConfig};
+use rust_news_trading_poc::strategy::Evaluator;
 use rust_news_trading_poc::telemetry::metric_registry::MetricRegistry;
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use rust_news_trading_poc::telemetry::server::{MetricsServerConfig, ViewHandle};
@@ -439,6 +441,9 @@ async fn run_serve_view(
             rendered_at: Utc::now(),
             sandbox: None,
             sandbox_policy: None,
+            sandbox_scorer: None,
+            sandbox_evaluator: None,
+            sandbox_stage_config: None,
         }),
         bind,
         duration_secs,
@@ -477,6 +482,17 @@ async fn run_serve_sandbox(config: AppConfig, addr: &str, duration_secs: u64) ->
 
     // Extract sandbox config before config is moved into the engine.
     let sandbox_token = config.sandbox_token.as_deref().unwrap_or("").to_string();
+
+    // Build the playground scorer and evaluator from config, the same way the
+    // engine builds them. The playground runs the scorer directly (not through
+    // the engine), so it needs its own handle.
+    let evaluator = Evaluator::from_config(&config);
+    let thresholds = evaluator.thresholds();
+    let scorer: Arc<dyn Scorer> = Arc::new(RulesScorer::new(thresholds));
+    let stage_config = StageConfig {
+        deadline: config.scorer.deadline(),
+        ..StageConfig::default()
+    };
 
     // Build the engine with sandbox mode enabled. The injector channel is
     // constructed only when the broker is virtual and live is not armed.
@@ -518,6 +534,9 @@ async fn run_serve_sandbox(config: AppConfig, addr: &str, duration_secs: u64) ->
             rendered_at: Utc::now(),
             sandbox: Some(injector_handle),
             sandbox_policy: Some(policy),
+            sandbox_scorer: Some(scorer),
+            sandbox_evaluator: Some(evaluator),
+            sandbox_stage_config: Some(stage_config),
         }),
         bind,
         duration_secs,

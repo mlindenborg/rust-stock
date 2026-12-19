@@ -136,6 +136,9 @@ async fn a_new_event_reaches_the_tab_within_one_second() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -202,6 +205,9 @@ async fn every_streamed_decision_row_carries_a_reason_code() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -268,6 +274,9 @@ async fn an_unexplainable_decision_is_not_streamed() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -328,6 +337,9 @@ async fn the_page_is_served_with_all_its_sections() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -370,6 +382,9 @@ async fn a_write_attempt_is_refused_by_the_server() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -411,6 +426,9 @@ async fn the_existing_routes_survive_the_new_ones() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -478,6 +496,9 @@ async fn a_fill_event_is_streamed_with_its_pnl() {
         rendered_at: chrono::Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -548,6 +569,9 @@ async fn sandbox_inject_accepts_valid_request_and_publishes() {
         rendered_at: chrono::Utc::now(),
         sandbox: Some(injector_handle),
         sandbox_policy: Some(policy),
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
@@ -635,6 +659,9 @@ async fn sandbox_inject_refuses_wrong_host() {
         rendered_at: chrono::Utc::now(),
         sandbox: Some(injector_handle),
         sandbox_policy: Some(policy),
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
@@ -717,6 +744,9 @@ async fn sandbox_inject_refuses_missing_token() {
         rendered_at: chrono::Utc::now(),
         sandbox: Some(injector_handle),
         sandbox_policy: Some(policy),
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
@@ -796,6 +826,9 @@ async fn sandbox_inject_refuses_wrong_token() {
         rendered_at: chrono::Utc::now(),
         sandbox: Some(injector_handle),
         sandbox_policy: Some(policy),
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
@@ -878,6 +911,9 @@ async fn sandbox_inject_refuses_when_token_unset() {
         rendered_at: chrono::Utc::now(),
         sandbox: Some(injector_handle),
         sandbox_policy: Some(policy),
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;

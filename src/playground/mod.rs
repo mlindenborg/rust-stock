@@ -61,7 +61,7 @@ pub const DEFAULT_RUNS: usize = 100;
 pub const MAX_RUNS: usize = 1_000;
 
 /// What one playground run produced.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PlaygroundResult {
     /// The score, when the backend produced one.
     pub score: Option<crate::scoring::Score>,
@@ -80,7 +80,7 @@ pub struct PlaygroundResult {
 }
 
 /// The decision the deterministic layer reached, with its reason code.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PlaygroundDecision {
     /// Whether the gates say to trade.
     pub buy: bool,
@@ -95,7 +95,7 @@ pub struct PlaygroundDecision {
 /// All three are monotonic. [`TimingBreakdown::total_us`] is their sum, so a
 /// caller cannot be shown a total that its components do not add up to — which
 /// is the specific failure a single opaque millisecond figure hides.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct TimingBreakdown {
     /// Time from submission to the backend returning, in microseconds.
     pub queue_and_inference_us: u64,
@@ -122,7 +122,7 @@ impl TimingBreakdown {
 /// Nearest-rank, over the same `hdrhistogram` the engine's own tracker uses, so
 /// a number shown here means the same thing as the same number in a session
 /// report.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct RunStats {
     /// How many runs produced a score rather than an error.
     pub completed: usize,

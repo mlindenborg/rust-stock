@@ -36,8 +36,13 @@ use tokio::net::{TcpListener, TcpStream};
 use super::metric_registry::MetricRegistry;
 use crate::engine::{InjectorHandle, InjectorOutcome};
 use crate::model::NewsEvent;
+use crate::model::instrument::InstrumentId;
+use crate::playground::{PlaygroundRequest, run_once};
 use crate::publish::EventPublisher;
 use crate::sandbox::SandboxPolicy;
+use crate::scoring::{Scorer, StageConfig};
+use crate::strategy::Evaluator;
+use crate::venues::VenueMic;
 use crate::view::ViewState;
 
 use serde_json;
@@ -66,6 +71,12 @@ pub const DOCUMENT_PATH_PREFIX: &str = "/document/";
 /// Route for sandbox event injection (SS-40 / W4). Only accepts POST, only
 /// when sandbox mode is enabled and the request passes authorisation.
 pub const SANDBOX_INJECT_PATH: &str = "/sandbox/inject";
+/// Route for the scoring playground page (SS-41 / W5). Only accepts GET,
+/// serves an HTML form.
+pub const SANDBOX_PATH: &str = "/sandbox";
+/// Route for scoring a playground request (SS-41 / W5). Only accepts POST,
+/// takes a JSON body, runs the engine's scorer directly and returns JSON.
+pub const SANDBOX_SCORE_PATH: &str = "/sandbox/score";
 
 /// The Prometheus text exposition `Content-Type`.
 ///
@@ -273,6 +284,16 @@ pub struct ViewHandle {
     /// Checked on every injection request: token, Host, Origin, live arming,
     /// and virtual-exchange confinement.
     pub sandbox_policy: Option<SandboxPolicy>,
+    /// The playground scorer, when sandbox mode is enabled (SS-41 / W5).
+    ///
+    /// `None` when sandbox mode is not enabled. The scorer is the same backend
+    /// the engine uses, so the playground's numbers match what the engine
+    /// would produce.
+    pub sandbox_scorer: Option<Arc<dyn Scorer>>,
+    /// The playground evaluator, when sandbox mode is enabled (SS-41 / W5).
+    pub sandbox_evaluator: Option<Evaluator>,
+    /// The scoring stage config, when sandbox mode is enabled (SS-41 / W5).
+    pub sandbox_stage_config: Option<StageConfig>,
 }
 
 impl ViewHandle {
@@ -293,6 +314,9 @@ impl ViewHandle {
             rendered_at: chrono::Utc::now(),
             sandbox: None,
             sandbox_policy: None,
+            sandbox_scorer: None,
+            sandbox_evaluator: None,
+            sandbox_stage_config: None,
         }
     }
 }
@@ -584,6 +608,33 @@ async fn handle_connection(
             )
             .await
         }
+        // Sandbox scoring page (SS-41 / W5): GET only, serves an HTML form.
+        SANDBOX_PATH => match view {
+            Some(_) => handle_sandbox_page(&mut stream, peer).await,
+            None => {
+                respond(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    "no sandbox page is attached to this endpoint\n",
+                    peer,
+                )
+                .await
+            }
+        },
+        // Sandbox scoring endpoint (SS-41 / W5): POST only, runs the engine's
+        // scorer directly and returns JSON.
+        SANDBOX_SCORE_PATH => {
+            handle_sandbox_score(
+                &mut stream,
+                &request,
+                peer,
+                view.and_then(|v| v.sandbox_scorer.as_ref()),
+                view.and_then(|v| v.sandbox_evaluator.as_ref()),
+                view.and_then(|v| v.sandbox_stage_config.as_ref()),
+            )
+            .await
+        }
         _ => {
             respond(
                 &mut stream,
@@ -712,6 +763,255 @@ async fn handle_sandbox_inject(
     }
 }
 
+/// Serve the scoring playground page (SS-41 / W5): an HTML form that lets an
+/// operator type a headline and see the score, decision and timing breakdown
+/// from the engine's own backend.
+async fn handle_sandbox_page(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+) -> Result<(), MetricsServerError> {
+    let html = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scoring Playground</title>
+<style>
+body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 1rem; background: #f5f5f5; }
+.container { max-width: 900px; margin: 0 auto; background: white; padding: 1.5rem; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+h1 { font-size: 1rem; margin-bottom: 1rem; color: #333; }
+form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.75rem; align-items: end; }
+input, select { padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; font-family: inherit; font-size: 0.95rem; }
+button { padding: 0.5rem 1rem; background: #1a7f37; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 0.95rem; font-weight: 600; }
+button:hover { background: #156b2c; }
+button.secondary { background: #6b7280; }
+button.secondary:hover { background: #4b5563; }
+.result { margin-top: 1.5rem; padding: 1rem; background: #f9fafb; border-radius: 8px; display: none; }
+.result h2 { font-size: 0.9rem; margin-top: 0; color: #6b7280; text-transform: uppercase; letter-spacing: 0.05em; }
+.result .score { font-size: 2rem; font-weight: 700; color: #1a7f37; }
+.result .decision { font-size: 1.25rem; font-weight: 600; margin: 0.5rem 0; }
+.result .decision.buy { color: #1a7f37; }
+.result .decision.no-buy { color: #b91c1c; }
+.result .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 0.5rem; margin-top: 1rem; }
+.stat { padding: 0.5rem; background: white; border-radius: 4px; border: 1px solid #e5e7eb; }
+.stat .label { font-size: 0.7rem; color: #6b7280; text-transform: uppercase; }
+.stat .value { font-size: 0.9rem; font-weight: 600; font-family: ui-monospace, monospace; }
+.error { color: #b91c1c; font-size: 0.9rem; margin-top: 0.5rem; }
+.timing { display: flex; gap: 1rem; margin-top: 1rem; }
+.timing-item { flex: 1; padding: 0.5rem; background: #f3f4f6; border-radius: 4px; }
+.timing-item .label { font-size: 0.7rem; color: #6b7280; }
+.timing-item .value { font-size: 0.9rem; font-weight: 600; font-family: ui-monospace, monospace; }
+.text-display { margin-top: 1rem; padding: 0.75rem; background: #f3f4f6; border-radius: 4px; font-family: ui-monospace, monospace; font-size: 0.85rem; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="container">
+<h1>Scoring Playground</h1>
+<form id="scoreForm">
+<input type="text" name="headline" placeholder="Headline (e.g. Novo Nordisk beats earnings)" required>
+<input type="text" name="leadText" placeholder="Lead text (optional)">
+<select name="instrument">
+<option value="XCSE.NOVO-B">NOVO-B (XCSE)</option>
+<option value="XSTO.VOLV-B">VOLV-B (XSTO)</option>
+<option value="XHEL.NESTE">NESTE (XHEL)</option>
+<option value="XICE.ARION">ARION (XICE)</option>
+</select>
+<input type="number" name="runs" min="1" max="1000" value="1" style="width: 70px;">
+<button type="submit">Score</button>
+<button type="button" class="secondary" onclick="document.getElementById('runs').value='100'; document.getElementById('scoreForm').submit();">Run 100 times</button>
+</form>
+<div id="result" class="result"></div>
+</div>
+<script>
+document.getElementById('scoreForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const formData = new FormData(e.target);
+    const payload = {
+        headline: formData.get('headline'),
+        lead_text: formData.get('leadText') || '',
+        instrument: formData.get('instrument'),
+        runs: parseInt(formData.get('runs')) || 1,
+    };
+    try {
+        const res = await fetch('/sandbox/score', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const json = await res.json();
+        const result = document.getElementById('result');
+        result.style.display = 'block';
+        if (!res.ok) {
+            result.innerHTML = '<h2>Error</h2><p class="error">' + (json.error || 'unknown error') + '</p>';
+            return;
+        }
+        const d = json.decision;
+        const s = json.score;
+        const t = json.timing;
+        const isBuy = d.buy;
+        result.innerHTML = `
+            <h2>Result</h2>
+            <div class="decision ${isBuy ? 'buy' : 'no-buy'}">${isBuy ? 'BUY' : 'NO-BUY'} - ${d.reason_code}</div>
+            <p>${d.detail}</p>
+            ${s ? `<div class="score">p_edge ${s.p_edge.toFixed(4)} &nbsp;|&nbsp; expected ${s.expected_net_bps.toFixed(1)} bps &nbsp;|&nbsp; conf ${s.confidence.toFixed(4)} &nbsp;|&nbsp; ${s.event_type}</div>` : '<div class="error">No score produced</div>'}
+            <div class="timing">
+                <div class="timing-item"><div class="label">Queue + Inference</div><div class="value">${t.queue_and_inference_us} µs</div></div>
+                <div class="timing-item"><div class="label">Decision Layer</div><div class="value">${t.decision_us} µs</div></div>
+                <div class="timing-item"><div class="label">Total</div><div class="value">${t.total_us()} µs</div></div>
+            </div>
+            <div class="stats">
+                <div class="stat"><div class="label">Token Count</div><div class="value">${json.token_count}</div></div>
+                <div class="stat"><div class="label">Cold Run</div><div class="value">${json.cold ? 'yes' : 'no'}</div></div>
+            </div>
+            <div class="text-display">${json.scoring_text}</div>
+        `;
+    } catch (err) {
+        const result = document.getElementById('result');
+        result.style.display = 'block';
+        result.innerHTML = '<h2>Error</h2><p class="error">Request failed: ' + err.message + '</p>';
+    }
+});
+</script>
+</body>
+</html>"#;
+    respond(stream, 200, "text/html; charset=utf-8", html, peer).await
+}
+
+/// Score a sandbox request: run the engine's scorer directly and return JSON.
+async fn handle_sandbox_score(
+    stream: &mut TcpStream,
+    request: &str,
+    peer: SocketAddr,
+    scorer: Option<&Arc<dyn Scorer>>,
+    evaluator: Option<&Evaluator>,
+    stage_config: Option<&StageConfig>,
+) -> Result<(), MetricsServerError> {
+    // Parse the request body.
+    let body = match request.find("\r\n\r\n") {
+        Some(idx) => &request[idx + 4..],
+        None => "",
+    };
+
+    let req: PlaygroundRequest = match serde_json::from_str(body) {
+        Ok(e) => e,
+        Err(_) => {
+            return respond(
+                stream,
+                400,
+                "application/json",
+                "{\"error\":\"invalid request JSON\"}",
+                peer,
+            )
+            .await;
+        }
+    };
+
+    // Validate the request.
+    if let Err(err) = req.validate() {
+        return respond(
+            stream,
+            400,
+            "application/json",
+            &format!("{{\"error\":\"{}\"}}", err),
+            peer,
+        )
+        .await;
+    }
+
+    let scorer = match scorer {
+        Some(s) => s,
+        None => {
+            return respond(
+                stream,
+                403,
+                "application/json",
+                "{\"error\":\"sandbox scoring is not enabled on this endpoint\"}",
+                peer,
+            )
+            .await;
+        }
+    };
+    let evaluator = match evaluator {
+        Some(e) => e,
+        None => {
+            return respond(
+                stream,
+                403,
+                "application/json",
+                "{\"error\":\"sandbox scoring is not enabled on this endpoint\"}",
+                peer,
+            )
+            .await;
+        }
+    };
+    let stage_config = match stage_config {
+        Some(s) => s,
+        None => {
+            return respond(
+                stream,
+                403,
+                "application/json",
+                "{\"error\":\"sandbox scoring is not enabled on this endpoint\"}",
+                peer,
+            )
+            .await;
+        }
+    };
+
+    // Parse the instrument.
+    let instrument = match parse_instrument_id(&req.instrument) {
+        Some(i) => i,
+        None => {
+            return respond(
+                stream,
+                400,
+                "application/json",
+                "{\"error\":\"invalid instrument id\"}",
+                peer,
+            )
+            .await;
+        }
+    };
+
+    // Run the scenario.
+    match run_once(
+        scorer,
+        evaluator,
+        &req,
+        instrument,
+        "playground",
+        *stage_config,
+    )
+    .await
+    {
+        Ok(result) => {
+            let json = serde_json::to_string(&result).expect("serialise result");
+            respond(stream, 200, "application/json", &json, peer).await
+        }
+        Err(err) => {
+            respond(
+                stream,
+                400,
+                "application/json",
+                &format!("{{\"error\":\"{}\"}}", err),
+                peer,
+            )
+            .await
+        }
+    }
+}
+
+/// Parse `VENUE.TICKER` into an [`InstrumentId`].
+fn parse_instrument_id(raw: &str) -> Option<InstrumentId> {
+    let (mic, ticker) = raw.split_once('.')?;
+    if mic.is_empty() || ticker.is_empty() {
+        return None;
+    }
+    Some(InstrumentId {
+        venue_mic: mic.trim().parse::<VenueMic>().ok()?,
+        ticker: ticker.trim().to_string(),
+    })
+}
+
 /// Stream `publisher`'s events to one browser tab until it goes away.
 ///
 /// ## Why a slow tab is harmless here
@@ -778,9 +1078,10 @@ const PER_INSTRUMENT_EVENTS: usize = crate::company::events::PER_INSTRUMENT_LIMI
 /// The path and method from a request line.
 ///
 /// Only `GET` is honoured for read routes, and `POST` only for
-/// `/sandbox/inject`. Anything else is rejected: a metrics endpoint has no
-/// writes beyond the sandbox injector, and answering a `POST` as though it were
-/// a scrape is how a debug endpoint becomes an actuator.
+/// `/sandbox/inject` (SS-40) and `/sandbox/score` (SS-41). Anything else is
+/// rejected: a metrics endpoint has no writes beyond the sandbox injector,
+/// and answering a `POST` as though it were a scrape is how a debug endpoint
+/// becomes an actuator.
 fn request_path(request: &str) -> Option<(String, String)> {
     let line = request.lines().next()?;
     let mut parts = line.split_whitespace();
@@ -789,8 +1090,11 @@ fn request_path(request: &str) -> Option<(String, String)> {
     let target = parts.next()?;
     let path = target.split('?').next().unwrap_or(target).to_string();
     match method {
+        "GET" if path == SANDBOX_PATH => Some((path, method.to_string())),
         "GET" => Some((path, method.to_string())),
-        "POST" if path == SANDBOX_INJECT_PATH => Some((path, method.to_string())),
+        "POST" if path == SANDBOX_INJECT_PATH || path == SANDBOX_SCORE_PATH => {
+            Some((path, method.to_string()))
+        }
         _ => None,
     }
 }
