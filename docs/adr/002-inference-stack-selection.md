@@ -53,23 +53,23 @@ from `benches/inference_matrix.rs`. These are the numbers this story produced:
 | row | tier | batch | n | p50 µs | p99 µs | vs 150 ms budget |
 |---|---|---|---|---|---|---|
 | harness-floor | cold | batch-1 | 1999 | 0.0 | 0.1 | 0.00007% |
-| prompt-assembly (no model) | cold | batch-1 | 1999 | 3.7 | 4.1 | 0.0027% |
+| prompt-assembly (no model) | cold | batch-1 | 1999 | 5.3 | 7.6 | 0.005% |
 | prompt-assembly (no model) | hot | batch-1 | 1999 | 0.3 | 0.4 | 0.00027% |
-| prompt-assembly (no model) | cold | burst | 9 | 74.8 | 75.0 | 0.05% |
-| all-MiniLM-L6-v2 (encoder) | in-process | batch-1 | 1999 | 5272.3 | 12561.7 | 8.4% |
-| all-MiniLM-L6-v2 (encoder) | in-process | burst | 9 | 109914.9 | 138179.2 | 92% |
+| prompt-assembly (no model) | cold | burst | 99 | 105.7 | 112.1 | 0.07% |
+| all-MiniLM-L6-v2 (encoder) | in-process | batch-1 | 1999 | 4073.1 | 7478.7 | 5.0% |
+| all-MiniLM-L6-v2 (encoder) | in-process | burst | 99 | 88891.7 | 117120.6 | 78% |
 
 What these say, and what they do not:
 
 - **The rig costs under a microsecond**, so it will not distort a real reading.
-- **Cold prompt assembly is ~4 µs and hot is ~0.4 µs**, so the prefix cache is
-  worth roughly 10× on the assembly path — measured, not asserted.
-- **A 20-event burst costs ~75 µs of assembly.** That is 0.05% of the 150 ms
+- **Cold prompt assembly is ~5 µs and hot is ~0.4 µs**, so the prefix cache is
+  worth roughly 13× on the assembly path — measured, not asserted.
+- **A 20-event burst costs ~112 µs of assembly.** That is 0.07% of the 150 ms
   scorer budget, so the burst scenario's cost is going to come from the model,
   not from building prompts.
-- **all-MiniLM-L6-v2 encoder batch-1 p99 is 12.6 ms**, well under the 150 ms
-  scorer budget (8.4% of budget). Burst p99 is 138 ms per closure of 20 passes
-  (~6.9 ms per pass) — also well under budget.
+- **all-MiniLM-L6-v2 encoder batch-1 p99 is 7.5 ms**, well under the 150 ms
+  scorer budget (5% of budget). Burst p99 is ~117 ms per closure of 20 passes
+  (~5.9 ms per pass) — also well under budget (78%).
 - **They say nothing about the LLM candidate.** No LLM weights downloaded yet.
 
 No LLM row exists yet. D8 (base-model choice) is still open between the encoder
@@ -77,8 +77,8 @@ and a small dense LLM. See measurement plan below.
 
 ## Measurement plan (what closes AC1)
 
-1. **Encoder measured**: all-MiniLM-L6-v2 batch-1 p99 = 12.6 ms, burst p99 =
-   ~6.9 ms per pass — both well under the 150 ms scorer budget. The encoder
+1. **Encoder measured**: all-MiniLM-L6-v2 batch-1 p99 = 7.5 ms, burst p99 =
+   ~5.9 ms per pass — both well under the 150 ms scorer budget. The encoder
    meets AC1's eligibility criterion (burst p99 ≤ 150 ms).
 2. **Download LLM weights**: a small dense LLM (≤2B params), quantized, run through
    llama.cpp, into `data/cache/` (not committed).
@@ -96,7 +96,7 @@ that number, when taken, lands in the same table.
 ## Decision
 
 **Encoder is eligible**: all-MiniLM-L6-v2 via ONNX Runtime, in-process, meets
-the burst p99 ≤ 150 ms budget (batch-1 p99 = 12.6 ms, burst ~6.9 ms per pass).
+the burst p99 ≤ 150 ms budget (batch-1 p99 = 7.5 ms, burst ~5.9 ms per pass).
 The LLM candidate has not been benchmarked yet. D8 remains open pending the LLM
 measurement — if the LLM cannot beat the encoder's burst p99, the encoder is
 the scorer and SS-34 is re-scoped to that backend.

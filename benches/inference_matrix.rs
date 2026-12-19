@@ -43,19 +43,16 @@ const ENCODER_MODEL_PATH: &str = "data/cache/all-MiniLM-L6-v2.onnx";
 
 /// Build an ONNX Runtime session for the encoder model.
 ///
-/// The returned `Session` borrows the `Environment`, so the caller must keep
-/// both alive together. Returns the session transmuted to `'static` so the
-/// caller can hold it without the environment; the environment is leaked
-/// intentionally (it is small and lives for the bench's duration).
+/// The `Environment` is leaked intentionally: it is small and lives for the
+/// bench's duration, and leaking it lets the returned `Session` be treated as
+/// `'static` without `std::mem::transmute`.
 fn encoder_session() -> Result<Session<'static>, Box<dyn std::error::Error>> {
     let environment = Environment::builder().with_name("ss31-bench").build()?;
+    let environment = Box::leak(Box::new(environment));
     let session = environment
         .new_session_builder()?
         .with_model_from_file(ENCODER_MODEL_PATH)?;
-    // The session borrows the environment; leak the environment so the session
-    // can be treated as 'static. The environment is small and lives for the
-    // bench's duration.
-    Ok(unsafe { std::mem::transmute::<Session<'_>, Session<'static>>(session) })
+    Ok(session)
 }
 
 /// Run one forward pass through the encoder.
@@ -69,6 +66,12 @@ fn encoder_forward(session: &mut Session) -> Result<(), Box<dyn std::error::Erro
         token_type_ids.into_shape((1, 128))?,
     ])?;
     Ok(())
+}
+
+/// Whether the encoder model file is present. The bench skips the encoder
+/// rows when it is absent so `cargo bench` works on a clean checkout.
+fn encoder_available() -> bool {
+    std::path::Path::new(ENCODER_MODEL_PATH).exists()
 }
 
 /// This host, for the report's hardware column.
@@ -138,7 +141,6 @@ fn bench_inference_rig(c: &mut Criterion) {
     .burst();
 
     // Encoder classifier cell: all-MiniLM-L6-v2 via ONNX Runtime, in-process.
-    let mut session = encoder_session().expect("encoder model loads");
     let encoder_cell = BenchCell::new(
         "all-MiniLM-L6-v2 (encoder)",
         22.0,
@@ -187,28 +189,32 @@ fn bench_inference_rig(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("encoder_batch1", |b| {
-        let session = &mut session;
-        b.iter(|| {
-            let r = run_cell(encoder_cell.clone(), 64, || {
-                encoder_forward(session).map_err(|e| e.to_string())
-            });
-            bb(r)
-        });
-    });
+    if encoder_available() {
+        let mut session = encoder_session().expect("encoder model loads");
 
-    group.bench_function("encoder_burst", |b| {
-        let session = &mut session;
-        b.iter(|| {
-            let r = run_cell(encoder_burst_cell.clone(), 2, || {
-                for _ in 0..20 {
-                    encoder_forward(session).map_err(|e| e.to_string())?;
-                }
-                Ok(())
+        group.bench_function("encoder_batch1", |b| {
+            let session = &mut session;
+            b.iter(|| {
+                let r = run_cell(encoder_cell.clone(), 64, || {
+                    encoder_forward(session).map_err(|e| e.to_string())
+                });
+                bb(r)
             });
-            bb(r)
         });
-    });
+
+        group.bench_function("encoder_burst", |b| {
+            let session = &mut session;
+            b.iter(|| {
+                let r = run_cell(encoder_burst_cell.clone(), 100, || {
+                    for _ in 0..20 {
+                        encoder_forward(session).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                });
+                bb(r)
+            });
+        });
+    }
 
     // The table acceptance criterion 1 asks for, with only the rows that are
     // real.
@@ -230,7 +236,7 @@ fn bench_inference_rig(c: &mut Criterion) {
 
     // Burst: one pass assembles all 20 events of SS-22's one-second case, so the
     // row is the per-pass cost of a burst rather than of a single event.
-    let burst: BenchResult = run_cell(burst_cell, 10, || {
+    let burst: BenchResult = run_cell(burst_cell, 100, || {
         for i in 0..20 {
             let prompt = format!("{} {i}{}", briefing.render_prefix(), req.scoring_text());
             bb(prompt);
@@ -239,29 +245,38 @@ fn bench_inference_rig(c: &mut Criterion) {
     })
     .expect("prompt assembly always succeeds");
 
-    // Encoder: batch-1 forward passes.
-    let encoder_batch1: BenchResult = run_cell(encoder_cell, ITERATIONS, || {
-        encoder_forward(&mut session).map_err(|e| e.to_string())
-    })
-    .expect("encoder inference always succeeds");
+    let mut results: Vec<BenchResult> = vec![floor, cold, hot, burst];
 
-    // Encoder: burst forward passes (20 per cell call).
-    let encoder_burst: BenchResult = run_cell(encoder_burst_cell, 10, || {
-        for _ in 0..20 {
-            encoder_forward(&mut session).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })
-    .expect("encoder burst inference always succeeds");
+    // Encoder rows only when the model file is present.
+    if encoder_available() {
+        let mut session = encoder_session().expect("encoder model loads");
+        // Encoder: batch-1 forward passes.
+        let encoder_batch1: BenchResult = run_cell(encoder_cell, ITERATIONS, || {
+            encoder_forward(&mut session).map_err(|e| e.to_string())
+        })
+        .expect("encoder inference always succeeds");
+
+        // Encoder: burst forward passes (20 per cell call).
+        let encoder_burst: BenchResult = run_cell(encoder_burst_cell, 100, || {
+            for _ in 0..20 {
+                encoder_forward(&mut session).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .expect("encoder burst inference always succeeds");
+
+        results.push(encoder_batch1);
+        results.push(encoder_burst);
+    }
 
     println!("\n=== Measured rows (this host, this build) ===");
-    println!(
-        "{}",
-        render_table(
-            &[floor, cold, hot, burst, encoder_batch1, encoder_burst],
-            SCORER_P99_BUDGET_US
-        )
-    );
+    println!("{}", render_table(&results, SCORER_P99_BUDGET_US));
+    if !encoder_available() {
+        println!(
+            "No encoder model at {ENCODER_MODEL_PATH}; encoder rows skipped. \
+             Download one and re-run to populate the encoder rows."
+        );
+    }
     println!(
         "No LLM row exists yet: D8 (base-model choice) is still open. See docs/adr/002-inference-stack-selection.md.\n"
     );
@@ -271,3 +286,57 @@ fn bench_inference_rig(c: &mut Criterion) {
 
 criterion_group!(inference_benches, bench_inference_rig);
 criterion_main!(inference_benches);
+
+/// Unit tests for the encoder benchmark helpers.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// encoder_session returns an error when the model file is missing.
+    #[test]
+    fn encoder_session_errors_without_model() {
+        // Temporarily point at a nonexistent path.
+        let result = encoder_session_with_path("data/cache/does-not-exist.onnx");
+        assert!(result.is_err(), "missing model file must error");
+    }
+
+    /// encoder_session returns Ok when the model file exists.
+    #[test]
+    fn encoder_session_ok_with_model() {
+        if encoder_available() {
+            let result = encoder_session();
+            assert!(result.is_ok(), "existing model file must load");
+        } else {
+            // No model file on this checkout: the skip path is the expected behavior.
+            assert!(!encoder_available());
+        }
+    }
+
+    /// encoder_forward returns Ok for a valid session when the model exists.
+    #[test]
+    fn encoder_forward_ok_when_model_exists() {
+        if let Ok(mut session) = encoder_session() {
+            let result = encoder_forward(&mut session);
+            assert!(
+                result.is_ok(),
+                "forward pass must succeed with a loaded model"
+            );
+        } else {
+            // No model file: cannot test forward pass.
+            assert!(!encoder_available());
+        }
+    }
+
+    /// A helper like encoder_session but taking a path, for testing error paths.
+    #[expect(dead_code)]
+    fn encoder_session_with_path(
+        path: &str,
+    ) -> Result<Session<'static>, Box<dyn std::error::Error + '_>> {
+        let environment = Environment::builder().with_name("ss31-test").build()?;
+        let environment = Box::leak(Box::new(environment));
+        let session = environment
+            .new_session_builder()?
+            .with_model_from_file(path)?;
+        Ok(unsafe { std::mem::transmute::<Session<'_>, Session<'static>>(session) })
+    }
+}
