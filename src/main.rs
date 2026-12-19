@@ -285,7 +285,7 @@ async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) ->
 
     tracing::info!(%bind, "running demo session before serving metrics");
 
-    let (report, _published, registry) = run_demo_session(config).await?;
+    let (report, _published, registry) = run_demo_session(config, None).await?;
     tracing::info!(
         decisions = report.decisions.len(),
         orders = report.orders.len(),
@@ -353,7 +353,13 @@ async fn run_serve_view(
 
     tracing::info!(%bind, "running demo session before serving the live view");
 
-    let (report, published, registry) = run_demo_session(config.clone()).await?;
+    // SS-69: wire a briefing store so the freshness gate is active. With no
+    // briefings loaded (nothing has ingested yet), every BUY candidate is
+    // refused with BRIEFING_MISSING — fail-closed. The store is empty until
+    // `--ingest` populates it, at which point the flags become real.
+    let store = Arc::new(BriefingStore::new());
+    let (report, published, registry) =
+        run_demo_session(config.clone(), Some(Arc::clone(&store))).await?;
 
     // The events go on the ring exactly as the engine published them: every
     // `EngineEventKind::Decision` carries the headline, the `Score` the scorer
@@ -389,8 +395,14 @@ async fn run_serve_view(
 
     // SS-70: the company pages. SS-68 shipped the renderers and the routes and
     // no caller built a row, so every company route 404'd; this is that caller.
-    let (company_pages, company_rows) =
-        build_company_pages(&config, &report, archive.as_deref()).await?;
+    let (company_pages, company_rows) = build_company_pages(
+        &config,
+        &report,
+        archive.as_deref(),
+        Some(&store),
+        config.max_briefing_age_hours,
+    )
+    .await?;
 
     tracing::info!(
         decisions = report.decisions.len(),
@@ -429,11 +441,20 @@ async fn build_company_pages(
     config: &AppConfig,
     report: &rust_news_trading_poc::sim::SessionReport,
     archive: Option<&rust_news_trading_poc::persistence::DocumentArchive>,
+    briefing_store: Option<&BriefingStore>,
+    max_briefing_age_hours: u64,
 ) -> Result<(
     std::collections::HashMap<String, rust_news_trading_poc::company::CompanyPage>,
     Vec<rust_news_trading_poc::company::CompanyRow>,
 )> {
-    rust_news_trading_poc::company::build_pages(config, report, archive).await
+    rust_news_trading_poc::company::build_pages(
+        config,
+        report,
+        archive,
+        briefing_store,
+        max_briefing_age_hours,
+    )
+    .await
 }
 /// Run the seeded demo scenario and fold its numbers into a registry.
 ///
@@ -442,6 +463,7 @@ async fn build_company_pages(
 /// errored must not be served as though it were healthy.
 async fn run_demo_session(
     config: AppConfig,
+    briefing_store: Option<Arc<BriefingStore>>,
 ) -> Result<(
     rust_news_trading_poc::sim::SessionReport,
     Vec<rust_news_trading_poc::publish::EngineEvent>,
@@ -449,7 +471,8 @@ async fn run_demo_session(
 )> {
     use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
 
-    let (report, published, outcome) = run_scenario(config, &default_scenario()).await;
+    let (report, published, outcome) =
+        run_scenario(config, &default_scenario(), briefing_store).await;
     match outcome {
         Ok(()) => {}
         // Report what was decided, then stop: serving a session that failed
@@ -510,7 +533,7 @@ async fn run_sim(config: AppConfig, fixture: Option<std::path::PathBuf>) -> Resu
 
     let scenario = Scenario::from_fixture(&path)?;
     let (report, _published, outcome) =
-        rust_news_trading_poc::sim::run_scenario(config, &scenario).await;
+        rust_news_trading_poc::sim::run_scenario(config, &scenario, None).await;
 
     print!("{}", render(&report));
 

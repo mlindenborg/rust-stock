@@ -128,7 +128,7 @@ async fn every_scenario_produces_its_documented_shape() {
         let scenario = Scenario::from_fixture(std::path::Path::new(case.path))
             .unwrap_or_else(|err| panic!("{} must load: {err}", case.path));
 
-        let (report, _published, outcome) = run_scenario(config(), &scenario).await;
+        let (report, _published, outcome) = run_scenario(config(), &scenario, None).await;
         assert!(outcome.is_ok(), "{} must complete: {outcome:?}", case.path);
 
         assert_eq!(
@@ -173,8 +173,8 @@ async fn a_scenario_repeats_identically() {
     let scenario = Scenario::from_fixture(std::path::Path::new(SCENARIOS[0].path))
         .expect("scenario must load");
 
-    let (first, _, _) = run_scenario(config(), &scenario).await;
-    let (second, _, _) = run_scenario(config(), &scenario).await;
+    let (first, _, _) = run_scenario(config(), &scenario, None).await;
+    let (second, _, _) = run_scenario(config(), &scenario, None).await;
 
     let shape = |r: &rust_news_trading_poc::sim::SessionReport| {
         (

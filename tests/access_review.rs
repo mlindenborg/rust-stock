@@ -427,6 +427,7 @@ async fn a_session_report_names_no_secret() {
         ])
         .expect("the shipped config must load"),
         &scenario,
+        None,
     )
     .await;
     assert!(outcome.is_ok(), "the demo must complete: {outcome:?}");

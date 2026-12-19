@@ -756,6 +756,15 @@ pub struct AppConfig {
     /// `[profiles.virtual_exchange]` (SS-19).
     #[serde(default)]
     pub virtual_exchange: VirtualExchangeConfig,
+    /// Maximum age of a briefing in hours before it is considered stale
+    /// (SS-69 / D4). A briefing older than this causes NO-BUY with
+    /// `BRIEFING_STALE`; a missing briefing causes `BRIEFING_MISSING`.
+    #[serde(default = "default_max_briefing_age_hours")]
+    pub max_briefing_age_hours: u64,
+}
+
+fn default_max_briefing_age_hours() -> u64 {
+    24
 }
 
 fn default_replay_seed() -> u64 {
@@ -836,6 +845,7 @@ impl Default for AppConfig {
             venues: Vec::new(),
             fx: None,
             virtual_exchange: VirtualExchangeConfig::default(),
+            max_briefing_age_hours: default_max_briefing_age_hours(),
         }
     }
 }

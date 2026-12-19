@@ -781,6 +781,8 @@ pub async fn build_pages(
     config: &crate::config::AppConfig,
     report: &crate::sim::SessionReport,
     archive: Option<&crate::persistence::DocumentArchive>,
+    briefing_store: Option<&crate::briefing::store::BriefingStore>,
+    max_briefing_age_hours: u64,
 ) -> Result<
     (
         std::collections::HashMap<String, CompanyPage>,
@@ -789,6 +791,7 @@ pub async fn build_pages(
     anyhow::Error,
 > {
     let rendered_at = chrono::Utc::now();
+    let limit = chrono::Duration::hours(max_briefing_age_hours as i64);
     let mut rows = Vec::with_capacity(config.instruments.len());
     let mut pages = std::collections::HashMap::with_capacity(config.instruments.len());
 
@@ -797,6 +800,19 @@ pub async fn build_pages(
         // href a row builds and the key the route looks up cannot drift.
         let id = format!("{}.{}", instrument.exchange, instrument.symbol);
         let ticker = instrument.symbol.clone();
+
+        // SS-69: look up this instrument's briefing, when a store is wired.
+        // `None` means no briefing exists at all — missing, not stale.
+        let briefing = briefing_store.and_then(|store| {
+            let Ok(venue) = instrument.exchange.parse::<crate::venues::VenueMic>() else {
+                return None;
+            };
+            let instrument_id = crate::model::InstrumentId::new(venue, instrument.symbol.clone());
+            store.get(&instrument_id)
+        });
+        let has_briefing = briefing.is_some();
+        let briefing_as_of = briefing.as_ref().map(|b| b.as_of);
+        let briefing_stale = briefing_as_of.is_some_and(|as_of| rendered_at - as_of > limit);
 
         let documents: Vec<DocumentRow> = match archive {
             Some(archive) => archive
@@ -883,8 +899,8 @@ pub async fn build_pages(
             name: instrument.name.clone(),
             currency: Some(instrument.currency.clone()),
             isin: None,
-            briefing_as_of: None,
-            has_briefing: false,
+            briefing_as_of,
+            has_briefing,
             document_count: archive.as_ref().map(|_| documents.len()),
             last_event_at: None,
         };
@@ -901,7 +917,7 @@ pub async fn build_pages(
                 base_currency: Some(report.base_currency.clone()),
                 realised_pnl_base: Some(report.realised_pnl_base),
                 unrealised_pnl_base: Some(report.unrealised_pnl_base),
-                briefing_stale: false,
+                briefing_stale,
                 rendered_at,
             },
         );
