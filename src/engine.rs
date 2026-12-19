@@ -2060,8 +2060,17 @@ mod tests {
     use crate::publish::EngineEventKind;
     use crate::scoring::ScoreOutcome;
     use std::alloc::{GlobalAlloc, Layout, System};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    use chrono::DateTime;
+
+    use crate::SCHEMA_VERSION;
+    use crate::briefing::contracts::{
+        BriefingFacts, BriefingProvenance, BriefingText, CompanyBriefing,
+    };
+    use crate::briefing::contracts::{LiquidityTier, MarketCapTier};
     use tokio::sync::broadcast;
 
     /// SS-51: the feed task *publishes* into the slots rather than forwarding
@@ -3126,6 +3135,148 @@ mod tests {
             allocated, 1,
             "the order path must not have grown: {allocated} allocations"
         );
+    }
+
+    /// SS-69 AC1: a stale briefing (older than max_briefing_age_hours) yields
+    /// NO-BUY with BRIEFING_STALE through Engine::run, and the counter increments.
+    #[tokio::test]
+    async fn a_stale_briefing_fails_closed_to_no_buy() {
+        let store = Arc::new(BriefingStore::new());
+        let briefing = ss69_test_briefing(Utc::now() - chrono::Duration::hours(48));
+        let instrument_id =
+            InstrumentId::new("XCSE".parse::<VenueMic>().expect("valid MIC"), "NOVO-B");
+        let mut set = BTreeMap::new();
+        set.insert(instrument_id.clone(), Arc::new(briefing));
+        store.swap(set);
+
+        let mut engine = Engine::new(tradable_config()).with_briefing_store(Arc::clone(&store));
+        let symbol = Symbol("NOVO-B");
+        let rows = publish_one_event(
+            &mut engine,
+            entry_event(Uuid::new_v4(), symbol),
+            entry_quote(symbol, 90.0),
+        )
+        .await;
+
+        let EngineEventKind::Decision {
+            reason_code, buy, ..
+        } = &rows[0].kind
+        else {
+            unreachable!("filtered to decision rows")
+        };
+        assert_eq!(reason_code, "BRIEFING_STALE");
+        assert!(!*buy, "a stale briefing must not buy");
+        assert_eq!(decision_codes(&engine), vec!["BRIEFING_STALE".to_string()]);
+        assert_eq!(
+            engine.briefing_stale_count(),
+            1,
+            "the stale counter increments"
+        );
+        assert_eq!(engine.briefing_missing_count(), 0);
+        assert!(order_ids(&engine).is_empty(), "no order was submitted");
+    }
+
+    /// SS-69 AC1: no briefing at all yields NO-BUY with BRIEFING_MISSING through
+    /// Engine::run, and the counter increments.
+    #[tokio::test]
+    async fn a_missing_briefing_fails_closed_to_no_buy() {
+        let store = Arc::new(BriefingStore::new());
+        let mut engine = Engine::new(tradable_config()).with_briefing_store(Arc::clone(&store));
+        let symbol = Symbol("NOVO-B");
+        let rows = publish_one_event(
+            &mut engine,
+            entry_event(Uuid::new_v4(), symbol),
+            entry_quote(symbol, 90.0),
+        )
+        .await;
+
+        let EngineEventKind::Decision {
+            reason_code, buy, ..
+        } = &rows[0].kind
+        else {
+            unreachable!("filtered to decision rows")
+        };
+        assert_eq!(reason_code, "BRIEFING_MISSING");
+        assert!(!*buy, "a missing briefing must not buy");
+        assert_eq!(
+            decision_codes(&engine),
+            vec!["BRIEFING_MISSING".to_string()]
+        );
+        assert_eq!(
+            engine.briefing_missing_count(),
+            1,
+            "the missing counter increments"
+        );
+        assert_eq!(engine.briefing_stale_count(), 0);
+        assert!(order_ids(&engine).is_empty(), "no order was submitted");
+    }
+
+    /// SS-69 AC2: a fresh briefing passes through to the scorer and the
+    /// decision is not blocked by the freshness gate.
+    #[tokio::test]
+    async fn a_fresh_briefing_passes_the_freshness_gate() {
+        let store = Arc::new(BriefingStore::new());
+        let briefing = ss69_test_briefing(Utc::now() - chrono::Duration::minutes(5));
+        let instrument_id =
+            InstrumentId::new("XCSE".parse::<VenueMic>().expect("valid MIC"), "NOVO-B");
+        let mut set = BTreeMap::new();
+        set.insert(instrument_id.clone(), Arc::new(briefing));
+        store.swap(set);
+
+        let mut engine = Engine::new(tradable_config()).with_briefing_store(Arc::clone(&store));
+        let symbol = Symbol("NOVO-B");
+        let rows = publish_one_event(
+            &mut engine,
+            entry_event(Uuid::new_v4(), symbol),
+            entry_quote(symbol, 90.0),
+        )
+        .await;
+
+        let EngineEventKind::Decision {
+            reason_code,
+            buy,
+            score,
+            ..
+        } = &rows[0].kind
+        else {
+            unreachable!("filtered to decision rows")
+        };
+        assert_eq!(reason_code, "SIGNAL_OK");
+        assert!(*buy, "a fresh briefing must not block");
+        assert!(score.is_some(), "a fresh briefing reaches the scorer");
+        assert_eq!(engine.briefing_stale_count(), 0);
+        assert_eq!(engine.briefing_missing_count(), 0);
+    }
+
+    /// Helper: a valid CompanyBriefing for a given `as_of` instant.
+    ///
+    /// Minimal but valid: empty reaction stats and empty text need no citations.
+    fn ss69_test_briefing(as_of: DateTime<Utc>) -> CompanyBriefing {
+        CompanyBriefing {
+            schema_version: SCHEMA_VERSION,
+            instrument_id: InstrumentId::new(
+                "XCSE".parse::<VenueMic>().expect("valid MIC"),
+                "NOVO-B",
+            ),
+            isin: None,
+            as_of,
+            facts: BriefingFacts {
+                atr_pct_20d: 1.42,
+                avg_spread_bps: 6.5,
+                adv_usd: 412_000_000.0,
+                liquidity_tier: LiquidityTier::A,
+                market_cap_tier: MarketCapTier::Large,
+                days_to_next_earnings: Some(41),
+            },
+            reaction_stats: BTreeMap::new(),
+            text: BriefingText::default(),
+            provenance: BriefingProvenance {
+                source_doc_ids: vec![],
+                crunch_model: "test".into(),
+                crunch_prompt_version: "v1".into(),
+                code_version: "test".into(),
+            },
+        }
     }
 
     /// The scoring seam reads the headline and the first sentence, never the rest

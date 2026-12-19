@@ -6,15 +6,20 @@
 //! that the routes SS-38 and SS-39 already had still answer — a new route must
 //! not disturb the ones it was added beside.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
+use rust_news_trading_poc::briefing::contracts::{
+    BriefingFacts, BriefingProvenance, BriefingText, LiquidityTier, MarketCapTier,
+};
+use rust_news_trading_poc::briefing::store::BriefingStore;
 use rust_news_trading_poc::company::{
     ClosedPositionRow, CompanyPage, CompanyRow, DecisionRow, DocumentRow, build_pages,
 };
 use rust_news_trading_poc::config::AppConfig;
+use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::persistence::{DocumentArchive, IncomingDocument};
 use rust_news_trading_poc::publish::{EngineEvent, EventPublisher};
 use rust_news_trading_poc::sim::SessionReport;
@@ -22,7 +27,9 @@ use rust_news_trading_poc::telemetry::server::{
     COMPANIES_PATH, DOCUMENT_PATH_PREFIX, HEALTHZ_PATH, METRICS_PATH, VIEW_PATH, ViewHandle,
 };
 use rust_news_trading_poc::telemetry::{MetricsServerConfig, server};
+use rust_news_trading_poc::venues::VenueMic;
 use rust_news_trading_poc::view::ViewState;
+use rust_news_trading_poc::{CompanyBriefing, SCHEMA_VERSION};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -576,6 +583,84 @@ async fn a_scored_decision_shows_headline_score_and_decision_time() {
         html.contains("earnings_beat"),
         "the event class is snake_case: {html}"
     );
+}
+
+/// SS-69 AC3: the briefing-staleness flag appears on the company page when a
+/// store is wired and the briefing is older than max_briefing_age_hours.
+#[tokio::test]
+async fn a_stale_briefing_is_flagged_on_the_company_page() {
+    let config = AppConfig::load(&[
+        "config/strategy.toml",
+        "config/risk.toml",
+        "config/instruments.toml",
+        "config/venues.toml",
+        "config/fx.toml",
+    ])
+    .expect("the shipped config must load");
+
+    let store = Arc::new(BriefingStore::new());
+    let stale_as_of = Utc::now() - ChronoDuration::hours(48);
+    let briefing = CompanyBriefing {
+        schema_version: SCHEMA_VERSION,
+        instrument_id: InstrumentId::new("XCSE".parse::<VenueMic>().expect("valid MIC"), "NOVO-B"),
+        isin: None,
+        as_of: stale_as_of,
+        facts: BriefingFacts {
+            atr_pct_20d: 1.42,
+            avg_spread_bps: 6.5,
+            adv_usd: 412_000_000.0,
+            liquidity_tier: LiquidityTier::A,
+            market_cap_tier: MarketCapTier::Large,
+            days_to_next_earnings: Some(41),
+        },
+        reaction_stats: BTreeMap::new(),
+        text: BriefingText::default(),
+        provenance: BriefingProvenance {
+            source_doc_ids: vec![],
+            crunch_model: "test".into(),
+            crunch_prompt_version: "v1".into(),
+            code_version: "test".into(),
+        },
+    };
+    let mut set = BTreeMap::new();
+    set.insert(
+        InstrumentId::new("XCSE".parse::<VenueMic>().expect("valid MIC"), "NOVO-B"),
+        Arc::new(briefing),
+    );
+    store.swap(set);
+
+    let report = SessionReport {
+        venue: "XCSE".into(),
+        decisions: vec![],
+        orders: vec![],
+        positions: vec![],
+        closed_positions: vec![],
+        realised_pnl_base: 0.0,
+        unrealised_pnl_base: 0.0,
+        base_currency: "DKK".into(),
+        latency: None,
+        competing_signals: vec![],
+    };
+
+    let (pages, _rows) = build_pages(
+        &config,
+        &report,
+        None,
+        Some(&store),
+        config.max_briefing_age_hours,
+    )
+    .await
+    .expect("build the company pages");
+
+    let page = pages
+        .get("XCSE.NOVO-B")
+        .expect("the configured universe holds NOVO-B");
+    assert!(
+        page.briefing_stale,
+        "a stale briefing must be flagged: {page:?}"
+    );
+    assert!(page.row.has_briefing, "the page must say a briefing exists");
+    assert_eq!(page.row.briefing_as_of, Some(stale_as_of));
 }
 
 /// AC5: a slow page subscriber never blocks the publisher.
