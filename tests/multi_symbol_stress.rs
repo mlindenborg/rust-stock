@@ -619,7 +619,7 @@ async fn the_session_report_names_competing_signals() {
     .expect("the shipped config must load");
 
     let (report, _published, outcome) =
-        rust_news_trading_poc::sim::run_scenario(config, &scenario).await;
+        rust_news_trading_poc::sim::run_scenario(config, &scenario, None).await;
     assert!(outcome.is_ok(), "the scenario must complete: {outcome:?}");
 
     assert_eq!(

@@ -289,9 +289,15 @@ async fn documents_render_from_the_archive_and_respect_as_of() {
         competing_signals: vec![],
     };
 
-    let (pages, rows) = build_pages(&config, &report, Some(&archive))
-        .await
-        .expect("build the company pages from the real archive");
+    let (pages, rows) = build_pages(
+        &config,
+        &report,
+        Some(&archive),
+        None,
+        config.max_briefing_age_hours,
+    )
+    .await
+    .expect("build the company pages from the real archive");
 
     let page = pages
         .get("XCSE.NOVO-B")

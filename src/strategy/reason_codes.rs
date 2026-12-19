@@ -29,6 +29,11 @@ pub enum ReasonCode {
     ScorerTimeout,
     /// The scoring backend returned an error rather than a score (SS-25).
     ScorerError,
+    /// The briefing for this instrument is older than `max_briefing_age_hours`
+    /// (SS-69 / D4). Trading on stale data is fail-closed.
+    BriefingStale,
+    /// No briefing exists for this instrument at all (SS-69 / D4).
+    BriefingMissing,
 }
 
 impl ReasonCode {
@@ -53,6 +58,8 @@ impl ReasonCode {
             Self::InstrumentExcluded => "INSTRUMENT_EXCLUDED",
             Self::ScorerTimeout => "SCORER_TIMEOUT",
             Self::ScorerError => "SCORER_ERROR",
+            Self::BriefingStale => "BRIEFING_STALE",
+            Self::BriefingMissing => "BRIEFING_MISSING",
         }
     }
 
@@ -105,6 +112,8 @@ mod tests {
             ReasonCode::InstrumentExcluded,
             ReasonCode::ScorerTimeout,
             ReasonCode::ScorerError,
+            ReasonCode::BriefingStale,
+            ReasonCode::BriefingMissing,
         ] {
             assert_eq!(code.to_string(), code.as_str());
         }

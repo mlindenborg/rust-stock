@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::briefing::store::BriefingStore;
 use crate::cache::{InstrumentCache, QuoteSlots};
 use crate::clock::Mono;
 use crate::config::{AppConfig, ScorerBackend};
@@ -150,6 +151,16 @@ pub struct Engine {
     /// How the scoring stage runs: its queue depth and its per-event deadline
     /// (SS-71).
     stage_config: StageConfig,
+    /// The briefing store, when wired (SS-69 / D4). `None` means no freshness
+    /// check — the engine trades exactly as before SS-69. `Some` means every
+    /// event's instrument is checked for a fresh briefing before scoring.
+    briefing_store: Option<Arc<BriefingStore>>,
+    /// Maximum age of a briefing in hours, from `config.max_briefing_age_hours`.
+    max_briefing_age_hours: u64,
+    /// How many decisions were refused because the briefing was too old.
+    briefing_stale_count: u64,
+    /// How many decisions were refused because no briefing exists at all.
+    briefing_missing_count: u64,
     /// The live-view publisher (SS-37), finally wired to the engine (SS-71).
     ///
     /// Until now nothing constructed one, so decisions were never published and
@@ -267,6 +278,7 @@ impl Engine {
             deadline: config.scorer.deadline(),
             ..StageConfig::default()
         };
+        let max_briefing_age_hours = config.max_briefing_age_hours;
         let limits = RiskLimits::from_config(&config.risk);
         let governor = RiskGovernor::new(config.risk_governor.clone());
         let pre_trade = PreTradePolicy::from_config(&config.pre_trade);
@@ -320,6 +332,10 @@ impl Engine {
             governor_denials: Vec::new(),
             scorer,
             stage_config,
+            briefing_store: None,
+            max_briefing_age_hours,
+            briefing_stale_count: 0,
+            briefing_missing_count: 0,
             publisher: EventPublisher::new(),
             started_at: Mono::now(),
             execution: None,
@@ -421,6 +437,18 @@ impl Engine {
     #[must_use]
     pub fn with_scorer(mut self, scorer: Arc<dyn Scorer>) -> Self {
         self.scorer = scorer;
+        self
+    }
+
+    /// Wire the briefing store into the engine (SS-69 / D4).
+    ///
+    /// When present, every event's instrument is checked for a fresh briefing
+    /// before scoring: a stale briefing yields NO-BUY `BRIEFING_STALE`, a
+    /// missing briefing yields NO-BUY `BRIEFING_MISSING`. When absent, the
+    /// engine trades exactly as before SS-69 — the gate is off.
+    #[must_use]
+    pub fn with_briefing_store(mut self, store: Arc<BriefingStore>) -> Self {
+        self.briefing_store = Some(store);
         self
     }
 
@@ -607,6 +635,20 @@ impl Engine {
     #[must_use]
     pub fn audit_failures(&self) -> u64 {
         self.audit_failures
+    }
+
+    /// How many decisions were refused because the briefing was too old
+    /// (SS-69 / D4).
+    #[must_use]
+    pub fn briefing_stale_count(&self) -> u64 {
+        self.briefing_stale_count
+    }
+
+    /// How many decisions were refused because no briefing exists at all
+    /// (SS-69 / D4).
+    #[must_use]
+    pub fn briefing_missing_count(&self) -> u64 {
+        self.briefing_missing_count
     }
 
     /// Run the main event loop until the news channel closes.
@@ -917,6 +959,46 @@ impl Engine {
                 .evaluator
                 .evaluate(&event, quote.as_ref(), existing_position.as_ref()),
         };
+
+        // SS-69: briefing freshness gate. Only matters when the rules say BUY
+        // — a NO-BUY from the gates is already final and carries its own reason.
+        // When a briefing store is wired, every BUY candidate is checked for a
+        // fresh briefing before the scorer sees it: stale → BRIEFING_STALE,
+        // missing → BRIEFING_MISSING, both fail-closed.
+        if let RuleDecision::Buy { .. } = &decision
+            && let Some(store) = &self.briefing_store
+        {
+            let instrument_id = self.instrument_id(event.symbol);
+            let briefing = instrument_id.and_then(|id| store.get(&id));
+            match briefing {
+                Some(briefing) => {
+                    let age = Utc::now() - briefing.as_of;
+                    let limit = chrono::Duration::hours(self.max_briefing_age_hours as i64);
+                    if age > limit {
+                        self.briefing_stale_count += 1;
+                        decision = RuleDecision::NoBuy {
+                            reason: ReasonCode::BriefingStale.with_detail(format!(
+                                "briefing for {} is {} hours old, limit is {}",
+                                event.symbol,
+                                age.num_hours(),
+                                self.max_briefing_age_hours
+                            )),
+                            config_version: self.config.config_version.clone(),
+                        };
+                    }
+                }
+                None => {
+                    self.briefing_missing_count += 1;
+                    decision = RuleDecision::NoBuy {
+                        reason: ReasonCode::BriefingMissing.with_detail(format!(
+                            "no briefing for {}; refusing to trade on missing data",
+                            event.symbol
+                        )),
+                        config_version: self.config.config_version.clone(),
+                    };
+                }
+            }
+        }
 
         // SS-71: the scorer, after every gate that can refuse the event and
         // before anything that spends money on it (addendum §1.3, §2.6).

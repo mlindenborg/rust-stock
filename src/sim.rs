@@ -14,6 +14,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -405,6 +406,7 @@ impl SessionReport {
 pub async fn run_scenario(
     config: AppConfig,
     scenario: &Scenario,
+    briefing_store: Option<Arc<crate::briefing::store::BriefingStore>>,
 ) -> (
     SessionReport,
     Vec<crate::publish::EngineEvent>,
@@ -430,6 +432,9 @@ pub async fn run_scenario(
     // in-memory quote feed does not feed it. Seed from the scenario so the
     // halt scenario can actually run (SS-19, SS-23).
     let mut engine = Engine::new(config);
+    if let Some(store) = briefing_store {
+        engine = engine.with_briefing_store(store);
+    }
     if let Some(sim) = engine.broker_as_virtual_exchange() {
         for event in &scenario.events {
             sim.set_price(event.symbol, event.price);
