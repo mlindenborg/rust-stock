@@ -53,6 +53,11 @@ pub const COMPANIES_PATH: &str = "/companies";
 /// route is `/company/XCSE.NOVO-B` and the match has to take the remainder of
 /// the path rather than a fixed string.
 pub const COMPANY_PATH_PREFIX: &str = "/company/";
+/// Route prefix serving one archived document's stored text (SS-70 / C1).
+///
+/// The id is the content hash, which is the archive's identity for a document,
+/// so a second route keyed on it is the archive's own key rather than a new one.
+pub const DOCUMENT_PATH_PREFIX: &str = "/document/";
 
 /// The Prometheus text exposition `Content-Type`.
 ///
@@ -222,6 +227,19 @@ pub struct ViewHandle {
     /// The channel the event stream reads. A slow tab is dropped by this,
     /// silently to the tab and loudly in the counter on the page.
     pub publisher: EventPublisher,
+    /// The raw document archive, when a database was attached (SS-70 / C1).
+    ///
+    /// `None` on the metrics path and in every test that is not about
+    /// documents: the `/document/` route answers 404 rather than pretending an
+    /// empty archive is an attached one.
+    pub documents: Option<Arc<crate::persistence::DocumentArchive>>,
+    /// The company pages' event subscriber, when one is attached (SS-70).
+    ///
+    /// `None` on the metrics path. A page rendered without one keeps whatever
+    /// decisions its snapshot carries, which is the SS-68 behaviour; a page
+    /// rendered with one shows the last 50 published decisions for its
+    /// instrument, which is what this story adds.
+    pub events: Option<Arc<crate::company::events::EventRing>>,
     /// One company's page, keyed by its `venue.ticker` id (SS-68).
     ///
     /// Immutable, like `state`: a page is built once from a finished run and
@@ -245,6 +263,8 @@ impl ViewHandle {
         Self {
             state,
             publisher,
+            documents: None,
+            events: None,
             company_pages: std::collections::HashMap::new(),
             company_rows: Vec::new(),
             rendered_at: chrono::Utc::now(),
@@ -363,11 +383,32 @@ async fn handle_connection(
                 let id = &path[COMPANY_PATH_PREFIX.len()..];
                 match view.company_pages.get(id) {
                     Some(page) => {
+                        // The snapshot page carries the sections that do not
+                        // change between requests. The ring carries the events,
+                        // which do, so the decision rows are taken from it when
+                        // one is attached and from the snapshot otherwise.
+                        //
+                        // The ring is keyed on the symbol the *publisher*
+                        // emits, which is a bare ticker, while the page is keyed
+                        // on `venue.ticker`. The page therefore asks for its own
+                        // ticker rather than its id: one `--serve-view` run
+                        // reports one venue, so within a ring the ticker is
+                        // unambiguous.
+                        let page = view
+                            .events
+                            .as_ref()
+                            .map(|ring| {
+                                let mut page = page.clone();
+                                page.decisions =
+                                    ring.recent(&page.row.ticker, PER_INSTRUMENT_EVENTS);
+                                page
+                            })
+                            .unwrap_or_else(|| page.clone());
                         respond(
                             &mut stream,
                             200,
                             "text/html; charset=utf-8",
-                            &crate::company::render_company_page(page),
+                            &crate::company::render_company_page(&page),
                             peer,
                         )
                         .await
@@ -395,6 +436,66 @@ async fn handle_connection(
                 .await
             }
         },
+        _ if path.starts_with(DOCUMENT_PATH_PREFIX) => {
+            let hash = &path[DOCUMENT_PATH_PREFIX.len()..];
+            let archive = view.and_then(|view| view.documents.as_ref());
+            // The instant the page this link came from was rendered at. Serving
+            // the text as of a *later* instant would let a follow-up link show
+            // a document the page it came from could not have linked to, which
+            // is a lookahead in the one place a reader trusts the round trip.
+            let as_of = view
+                .map(|view| view.rendered_at)
+                .unwrap_or_else(chrono::Utc::now);
+            match archive {
+                Some(archive) => {
+                    // The stored text is served as `text/plain`, so a hostile
+                    // document body is displayed rather than parsed. That is the
+                    // whole escaping strategy for this route, and it is why the
+                    // body is not run through `escape_html`: a document's text is
+                    // the payload, not a fragment of a page.
+                    match archive.document_for(hash, as_of).await {
+                        Ok(Some(document)) => {
+                            respond(
+                                &mut stream,
+                                200,
+                                "text/plain; charset=utf-8",
+                                &document.plain_text,
+                                peer,
+                            )
+                            .await
+                        }
+                        // An unknown hash is a broken link, which is a 404 and
+                        // not a server error.
+                        Ok(None) => {
+                            respond(
+                                &mut stream,
+                                404,
+                                "text/plain",
+                                &format!("no archived document with hash {hash}\n"),
+                                peer,
+                            )
+                            .await
+                        }
+                        Err(err) => {
+                            respond(&mut stream, 500, "text/plain", &format!("{err}\n"), peer).await
+                        }
+                    }
+                }
+                // No archive attached: the document rows are on a page nobody
+                // can reach, so the link would 404 anywhere. Saying so is
+                // better than a bare 404.
+                None => {
+                    respond(
+                        &mut stream,
+                        404,
+                        "text/plain",
+                        "no document archive is attached to this endpoint\n",
+                        peer,
+                    )
+                    .await
+                }
+            }
+        }
         _ => {
             respond(
                 &mut stream,
@@ -463,6 +564,13 @@ async fn stream_events(
         }
     }
 }
+
+/// How many events one company page shows.
+///
+/// The same bound the ring keeps, so a page asks for everything the ring has
+/// rather than a second, smaller number that would silently truncate a
+/// different way than eviction does.
+const PER_INSTRUMENT_EVENTS: usize = crate::company::events::PER_INSTRUMENT_LIMIT;
 
 /// The path from a request line, if it is a well-formed `GET`.
 ///

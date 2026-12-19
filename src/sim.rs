@@ -405,7 +405,11 @@ impl SessionReport {
 pub async fn run_scenario(
     config: AppConfig,
     scenario: &Scenario,
-) -> (SessionReport, Result<(), EngineError>) {
+) -> (
+    SessionReport,
+    Vec<crate::publish::EngineEvent>,
+    Result<(), EngineError>,
+) {
     let news_events: Vec<NewsEvent> = scenario
         .events
         .iter()
@@ -432,7 +436,23 @@ pub async fn run_scenario(
         }
     }
     let venue = engine.broker_name().to_string();
+    // The publisher holds no receiver of its own, so a subscriber has to be
+    // attached *before* the run: a cursor starts at the current write position,
+    // and a reader that subscribes after the last event would see nothing at
+    // all. These are the engine's own published decisions, scores and
+    // per-event decision times included (SS-71), which is what the company
+    // page's events section renders.
+    let mut published_rx = engine.publisher().subscribe();
     let result = engine.run(news_feed, quote_feed).await;
+
+    // Drained after the run, so every event the session emitted is already in
+    // the ring. The ring is bounded at the publisher's capacity and the demo
+    // scenarios are small, so nothing is lost here; a session big enough to
+    // overflow it would lose its oldest rows, which the publisher counts.
+    let mut published = Vec::new();
+    while let Ok(event) = published_rx.try_recv() {
+        published.push(event);
+    }
 
     // The audit trail is the record of what the engine decided and submitted.
     let mut decisions = Vec::new();
@@ -597,7 +617,7 @@ pub async fn run_scenario(
             .collect(),
     };
 
-    (report, result)
+    (report, published, result)
 }
 
 /// Render the report as text a human can read in one pass.

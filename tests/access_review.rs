@@ -417,7 +417,7 @@ fn secret_detection_is_by_field_name() {
 async fn a_session_report_names_no_secret() {
     let scenario = Scenario::from_fixture(std::path::Path::new("data/fixtures/demo_up_five.jsonl"))
         .expect("the demo fixture must load");
-    let (report, outcome) = run_scenario(
+    let (report, _published, outcome) = run_scenario(
         AppConfig::load(&[
             "config/strategy.toml",
             "config/risk.toml",

@@ -24,7 +24,7 @@ fn config() -> AppConfig {
 /// decisions, fills, positions and latency.
 #[tokio::test]
 async fn a_seeded_scenario_produces_a_full_session_summary() {
-    let (report, outcome) = run_scenario(config(), &default_scenario()).await;
+    let (report, _published, outcome) = run_scenario(config(), &default_scenario()).await;
 
     assert!(
         outcome.is_ok(),
@@ -65,7 +65,7 @@ async fn a_seeded_scenario_produces_a_full_session_summary() {
 /// labelled from the evaluator's own code rather than from the outcome.
 #[tokio::test]
 async fn every_decision_is_labelled_with_a_reason_code() {
-    let (report, _) = run_scenario(config(), &default_scenario()).await;
+    let (report, _, _) = run_scenario(config(), &default_scenario()).await;
 
     for decision in &report.decisions {
         assert!(
@@ -99,7 +99,7 @@ async fn every_decision_is_labelled_with_a_reason_code() {
 /// the report must not relabel a risk-blocked signal as a rejection.
 #[tokio::test]
 async fn a_risk_blocked_signal_is_shown_as_a_buy_with_no_order() {
-    let (report, _) = run_scenario(config(), &default_scenario()).await;
+    let (report, _, _) = run_scenario(config(), &default_scenario()).await;
 
     let blocked = report
         .decisions
@@ -119,7 +119,7 @@ async fn a_risk_blocked_signal_is_shown_as_a_buy_with_no_order() {
 /// The report renders the sections its acceptance criterion names.
 #[tokio::test]
 async fn the_report_renders_every_section() {
-    let (report, _) = run_scenario(config(), &default_scenario()).await;
+    let (report, _, _) = run_scenario(config(), &default_scenario()).await;
     let text = render(&report);
 
     for heading in [
@@ -166,7 +166,7 @@ async fn a_noise_only_scenario_places_no_orders() {
         ScenarioEvent::noise(Symbol("DSV"), "Microsoft mentioned in passing", 90.0),
     ]);
 
-    let (report, outcome) = run_scenario(config(), &scenario).await;
+    let (report, _published, outcome) = run_scenario(config(), &scenario).await;
 
     assert!(outcome.is_ok());
     assert_eq!(report.decisions.len(), 2);
@@ -178,7 +178,7 @@ async fn a_noise_only_scenario_places_no_orders() {
 /// P&L is expressed in the base currency, normalised through the FX cache.
 #[tokio::test]
 async fn pnl_is_reported_in_the_base_currency() {
-    let (report, _) = run_scenario(config(), &default_scenario()).await;
+    let (report, _, _) = run_scenario(config(), &default_scenario()).await;
 
     assert_eq!(report.base_currency, "DKK");
     // Positions are USD-denominated, so a non-zero figure proves FX was applied.
