@@ -92,6 +92,9 @@ fn one_company_handle() -> ViewHandle {
         rendered_at: Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     }
 }
 
@@ -916,6 +919,9 @@ async fn hostile_text_is_escaped_over_the_wire() {
         rendered_at: Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
@@ -966,6 +972,9 @@ async fn a_closed_position_shows_its_realised_pnl() {
         rendered_at: Utc::now(),
         sandbox: None,
         sandbox_policy: None,
+        sandbox_scorer: None,
+        sandbox_evaluator: None,
+        sandbox_stage_config: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
