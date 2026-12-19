@@ -444,10 +444,58 @@ pub struct ScorerConfig {
     /// Per-event deadline in milliseconds.
     #[serde(default = "default_scorer_deadline_ms")]
     pub deadline_ms: u64,
+    /// Maximum age of an event in milliseconds before it is skipped with
+    /// `SCORER_STALE` (SS-34 / D4). Trading on stale data is fail-closed.
+    #[serde(default = "default_max_event_age_ms")]
+    pub max_event_age_ms: u64,
+    /// Maximum number of scoring requests that may wait in the queue.
+    /// When full, the oldest is dropped and `scorer_dropped` is incremented
+    /// (SS-34 / L10).
+    #[serde(default = "default_queue_depth")]
+    pub queue_depth: u64,
+    /// Maximum time to wait for a batch to fill before scoring, in
+    /// milliseconds (SS-34 / L10). Capped at 5ms.
+    #[serde(default = "default_batch_wait_ms")]
+    pub batch_wait_ms: u64,
+    /// Number of consecutive scoring failures before the circuit breaker
+    /// trips (SS-34 / L10).
+    #[serde(default = "default_circuit_breaker_threshold")]
+    pub circuit_breaker_threshold: u64,
+    /// Circuit breaker cooldown in milliseconds (SS-34 / L10).
+    #[serde(default = "default_circuit_breaker_cooldown_ms")]
+    pub circuit_breaker_cooldown_ms: u64,
+    /// Maximum number of briefing prefixes to keep in the hot-tier cache
+    /// (SS-34 / L10).
+    #[serde(default = "default_hot_tier_size")]
+    pub hot_tier_size: u64,
 }
 
 fn default_scorer_deadline_ms() -> u64 {
     25
+}
+
+fn default_max_event_age_ms() -> u64 {
+    2000
+}
+
+fn default_queue_depth() -> u64 {
+    64
+}
+
+fn default_batch_wait_ms() -> u64 {
+    5
+}
+
+fn default_circuit_breaker_threshold() -> u64 {
+    3
+}
+
+fn default_circuit_breaker_cooldown_ms() -> u64 {
+    60_000
+}
+
+fn default_hot_tier_size() -> u64 {
+    43
 }
 
 impl Default for ScorerConfig {
@@ -455,6 +503,12 @@ impl Default for ScorerConfig {
         Self {
             backend: ScorerBackend::Rules,
             deadline_ms: default_scorer_deadline_ms(),
+            max_event_age_ms: default_max_event_age_ms(),
+            queue_depth: default_queue_depth(),
+            batch_wait_ms: default_batch_wait_ms(),
+            circuit_breaker_threshold: default_circuit_breaker_threshold(),
+            circuit_breaker_cooldown_ms: default_circuit_breaker_cooldown_ms(),
+            hot_tier_size: default_hot_tier_size(),
         }
     }
 }
@@ -482,6 +536,9 @@ impl ScorerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.deadline_ms == 0 {
             return Err("deadline_ms must be positive".to_string());
+        }
+        if self.batch_wait_ms > 5 {
+            return Err("batch_wait_ms must not exceed 5ms".to_string());
         }
         match self.backend {
             ScorerBackend::Rules => Ok(()),

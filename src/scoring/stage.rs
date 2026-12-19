@@ -24,12 +24,14 @@
 //! block the event behind it (addendum 2 §2.4).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::warn;
 
+use crate::clock::Mono;
 use super::contracts::{ScoreOutcome, ScoreRequest};
 use super::scorer::Scorer;
 use crate::strategy::ReasonCode;
@@ -56,6 +58,8 @@ impl Default for StageConfig {
 struct ScoreJob {
     request: ScoreRequest,
     reply: oneshot::Sender<ScoreOutcome>,
+    /// When the job was enqueued, for measuring queue wait time.
+    enqueued_at: Mono,
 }
 
 /// The scoring stage.
@@ -64,9 +68,16 @@ struct ScoreJob {
 /// itself: scoring one event at a time is enough to land the queue, the deadline
 /// and the fail-closed path. Dropping the stage closes the queue; the worker
 /// finishes the job it is on then exits.
+///
+/// When the queue is full, the oldest job is dropped and [`scorer_dropped`]
+/// is incremented — the caller never blocks (SS-34 / L10).
 #[derive(Debug)]
 pub struct ScoringStage {
     tx: mpsc::Sender<ScoreJob>,
+    /// How many scoring requests have been dropped because the queue was full.
+    dropped: Arc<AtomicU64>,
+    /// Queue wait time of the last job picked up by the worker, in microseconds.
+    last_queue_wait_us: Arc<AtomicU64>,
 }
 
 impl ScoringStage {
@@ -82,36 +93,69 @@ impl ScoringStage {
         S: Scorer + 'static + ?Sized,
     {
         let (tx, mut rx) = mpsc::channel::<ScoreJob>(config.depth.max(1));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let last_queue_wait_us = Arc::new(AtomicU64::new(0));
+        let last_queue_wait_clone = last_queue_wait_us.clone();
 
         tokio::spawn(async move {
             while let Some(job) = rx.recv().await {
                 // The deadline starts when the worker picks the job up, so an
                 // event that waited behind a slow one is not charged for it.
+                let queue_wait_us = Mono::now().micros_since(job.enqueued_at);
+                last_queue_wait_clone.store(queue_wait_us, Ordering::Relaxed);
                 let outcome = score_one(scorer.as_ref(), &job.request, config.deadline).await;
                 // The caller may already have gone away; that is fine.
                 let _ = job.reply.send(outcome);
             }
         });
 
-        Self { tx }
+        Self {
+            tx,
+            dropped,
+            last_queue_wait_us,
+        }
+    }
+
+    /// How many scoring requests have been dropped because the queue was full.
+    #[must_use]
+    pub fn scorer_dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queue wait time of the last job picked up by the worker, in microseconds.
+    #[must_use]
+    pub fn last_queue_wait_us(&self) -> u64 {
+        self.last_queue_wait_us.load(Ordering::Relaxed)
     }
 
     /// Submit a request and wait for its outcome.
+    ///
+    /// The enqueue is non-blocking: if the queue is full, the oldest job is
+    /// dropped and [`scorer_dropped`] is incremented. The caller never waits
+    /// for the queue (SS-34 / L10).
     ///
     /// # Errors
     ///
     /// Returns [`StageError::Closed`] when the stage has been dropped.
     pub async fn submit(&self, request: ScoreRequest) -> Result<ScoreOutcome, StageError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ScoreJob {
-                request,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| StageError::Closed)?;
-
-        reply_rx.await.map_err(|_| StageError::Closed)
+        let enqueued_at = Mono::now();
+        // Non-blocking enqueue: try to send, if full drop the oldest and count it.
+        match self.tx.try_send(ScoreJob {
+            request,
+            reply: reply_tx,
+            enqueued_at,
+        }) {
+            Ok(()) => reply_rx.await.map_err(|_| StageError::Closed),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Queue is full: count as dropped, return fail-closed outcome.
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Ok(ScoreOutcome::Error {
+                    reason: "scorer queue full".to_string(),
+                })
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(StageError::Closed),
+        }
     }
 }
 

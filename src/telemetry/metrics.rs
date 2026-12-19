@@ -21,6 +21,9 @@ pub const SEGMENTS: &[LatencySegment] = &[
     LatencySegment::RulesToSubmit,
     LatencySegment::SubmitToAck,
     LatencySegment::AckToFill,
+    LatencySegment::ScorerQueueWait,
+    LatencySegment::ScorerInference,
+    LatencySegment::ScorerTotal,
 ];
 
 /// The segment the historic p50/p95/p99 API reports.
@@ -39,6 +42,9 @@ pub enum LatencySegment {
     RulesToSubmit,
     SubmitToAck,
     AckToFill,
+    ScorerQueueWait,
+    ScorerInference,
+    ScorerTotal,
 }
 
 impl LatencySegment {
@@ -50,6 +56,9 @@ impl LatencySegment {
             Self::RulesToSubmit => 1,
             Self::SubmitToAck => 2,
             Self::AckToFill => 3,
+            Self::ScorerQueueWait => 4,
+            Self::ScorerInference => 5,
+            Self::ScorerTotal => 6,
         }
     }
 
@@ -61,6 +70,9 @@ impl LatencySegment {
             Self::RulesToSubmit => "rules_to_submit",
             Self::SubmitToAck => "submit_to_ack",
             Self::AckToFill => "ack_to_fill",
+            Self::ScorerQueueWait => "scorer_queue_wait",
+            Self::ScorerInference => "scorer_inference",
+            Self::ScorerTotal => "scorer_total",
         }
     }
 }
@@ -104,6 +116,9 @@ pub struct LatencySnapshot {
     pub rules_to_submit_us: Option<u64>,
     pub submit_to_ack_us: Option<u64>,
     pub ack_to_fill_us: Option<u64>,
+    pub scorer_queue_wait_us: Option<u64>,
+    pub scorer_inference_us: Option<u64>,
+    pub scorer_total_us: Option<u64>,
 }
 
 impl LatencySnapshot {
@@ -139,12 +154,15 @@ impl LatencySnapshot {
     /// Handover 2 §5.3: a local p95 alone is not a result. Reporting segments
     /// separately is what stops a healthy total from hiding a slow stage.
     #[must_use]
-    pub fn segments(&self) -> [(&'static str, Option<u64>); 4] {
+    pub fn segments(&self) -> [(&'static str, Option<u64>); 7] {
         [
             ("feed_to_rules", self.feed_to_rules_us),
             ("rules_to_submit", self.rules_to_submit_us),
             ("submit_to_ack", self.submit_to_ack_us),
             ("ack_to_fill", self.ack_to_fill_us),
+            ("scorer_queue_wait", self.scorer_queue_wait_us),
+            ("scorer_inference", self.scorer_inference_us),
+            ("scorer_total", self.scorer_total_us),
         ]
     }
 }
@@ -348,6 +366,9 @@ mod tests {
             rules_to_submit_us: Some(us),
             submit_to_ack_us: Some(us),
             ack_to_fill_us: Some(us),
+            scorer_queue_wait_us: None,
+            scorer_inference_us: None,
+            scorer_total_us: None,
         }
     }
 
@@ -437,7 +458,7 @@ mod tests {
         });
 
         let report = tracker.segment_report();
-        assert_eq!(report.len(), 4);
+        assert_eq!(report.len(), 7);
 
         assert!(report[0].observed, "feed_to_rules was recorded");
         assert!(report[0].p50_us.is_some());
@@ -510,7 +531,16 @@ mod tests {
     fn a_segment_saturates_rather_than_being_dropped() {
         let mut tracker = LatencyTracker::new(4);
         // Far beyond the recordable range: a stalled engine, not a fast one.
-        tracker.record(snapshot(Uuid::nil(), u64::MAX));
+        tracker.record(LatencySnapshot {
+            event_id: Uuid::nil(),
+            feed_to_rules_us: Some(u64::MAX),
+            rules_to_submit_us: Some(u64::MAX),
+            submit_to_ack_us: Some(u64::MAX),
+            ack_to_fill_us: Some(u64::MAX),
+            scorer_queue_wait_us: Some(u64::MAX),
+            scorer_inference_us: Some(u64::MAX),
+            scorer_total_us: Some(u64::MAX),
+        });
 
         let report = tracker.segment_report();
         for entry in &report {
