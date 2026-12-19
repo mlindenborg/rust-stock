@@ -966,6 +966,10 @@ pub struct CliConfig {
 
     /// Where the document archive lives (SS-67). Defaults to the audit
     /// database's directory, so one host has one data directory.
+    ///
+    /// One path, one database: `--ingest` writes it and `--serve-view`'s
+    /// company pages read it (SS-70), so a host that runs both names it once
+    /// rather than through two flags that could disagree.
     #[arg(long, value_name = "PATH")]
     pub archive: Option<String>,
 

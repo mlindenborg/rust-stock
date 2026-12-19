@@ -10,16 +10,22 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
-use rust_news_trading_poc::company::{ClosedPositionRow, CompanyPage, CompanyRow, DecisionRow};
-use rust_news_trading_poc::publish::EventPublisher;
+use chrono::{Duration as ChronoDuration, Utc};
+use rust_news_trading_poc::company::{
+    ClosedPositionRow, CompanyPage, CompanyRow, DecisionRow, DocumentRow, build_pages,
+};
+use rust_news_trading_poc::config::AppConfig;
+use rust_news_trading_poc::persistence::{DocumentArchive, IncomingDocument};
+use rust_news_trading_poc::publish::{EngineEvent, EventPublisher};
+use rust_news_trading_poc::sim::SessionReport;
 use rust_news_trading_poc::telemetry::server::{
-    COMPANIES_PATH, HEALTHZ_PATH, METRICS_PATH, VIEW_PATH, ViewHandle,
+    COMPANIES_PATH, DOCUMENT_PATH_PREFIX, HEALTHZ_PATH, METRICS_PATH, VIEW_PATH, ViewHandle,
 };
 use rust_news_trading_poc::telemetry::{MetricsServerConfig, server};
 use rust_news_trading_poc::view::ViewState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use uuid::Uuid;
 
 fn novo_row() -> CompanyRow {
     CompanyRow {
@@ -42,13 +48,17 @@ fn novo_page() -> CompanyPage {
     CompanyPage {
         row: novo_row(),
         briefing_html: None,
-        document_count: None,
+        documents: Vec::new(),
         decisions: vec![DecisionRow {
             symbol: "NOVO-B".into(),
             reason_code: "SIGNAL_OK".into(),
             detail: "sentiment POSITIVE".into(),
             signal_buy: true,
             order_placed: true,
+            headline: None,
+            score: None,
+            decision_us: None,
+            emitted_at_ms: None,
         }],
         position: None,
         closed: Vec::new(),
@@ -57,6 +67,7 @@ fn novo_page() -> CompanyPage {
         unrealised_pnl_base: None,
         briefing_stale: false,
         rendered_at: Utc::now(),
+        archive_attached: true,
     }
 }
 
@@ -67,10 +78,59 @@ fn one_company_handle() -> ViewHandle {
     ViewHandle {
         state: Arc::new(ViewState::empty()),
         publisher: EventPublisher::new(),
+        documents: None,
+        events: None,
         company_pages: pages,
         company_rows: vec![novo_row()],
         rendered_at: Utc::now(),
     }
+}
+
+/// An archive with the documents one instrument has, in a temporary database.
+///
+/// The archive's own append-only rules apply, so these are real inserts through
+/// `DocumentArchive::insert` rather than a fixture that skips the dedup path.
+async fn archive_with_documents() -> (tempfile::TempDir, DocumentArchive) {
+    let dir = tempfile::tempdir().expect("a temp directory");
+    let path = dir.path().join("archive.db");
+    let archive = DocumentArchive::open(path.to_str().expect("a utf-8 path"))
+        .await
+        .expect("the archive opens");
+
+    let old = IncomingDocument {
+        instrument: "XCSE.NOVO-B".into(),
+        source: "announcements".into(),
+        source_doc_id: "doc-1".into(),
+        published_at: Some(Utc::now() - ChronoDuration::days(1)),
+        title: "Q3 interim report".into(),
+        url: "https://example.invalid/q3".into(),
+        // The text is the dedup key, so the future document carries different
+        // text or it would arrive as the *same* document rather than a second
+        // one, and the as-of assertion would not be testing anything.
+        plain_text: "revenue grew in the quarter".into(),
+    };
+    let new = IncomingDocument {
+        // Published an hour from now, which is after any render of this page.
+        // The archive's as-of query must not return it.
+        published_at: Some(Utc::now() + ChronoDuration::hours(1)),
+        source_doc_id: "doc-2".into(),
+        title: "tomorrows announcement".into(),
+        plain_text: "an announcement that has not happened yet".into(),
+        ..old.clone()
+    };
+    assert_eq!(
+        archive.insert(&old).await.expect("insert the old document"),
+        rust_news_trading_poc::persistence::InsertOutcome::Inserted
+    );
+    assert_eq!(
+        archive
+            .insert(&new)
+            .await
+            .expect("insert the future document"),
+        rust_news_trading_poc::persistence::InsertOutcome::Inserted
+    );
+
+    (dir, archive)
 }
 
 async fn start_server(
@@ -181,7 +241,379 @@ async fn the_company_page_renders_every_section() {
     assert!(page.contains("SIGNAL_OK"), "{page}");
     assert!(page.contains("BUY"), "{page}");
     // And the sections with no source name it rather than going blank.
-    assert!(page.contains("SS-66"), "the documents gap is named: {page}");
+    assert!(
+        page.contains("no documents published for this instrument"),
+        "{page}"
+    );
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// AC1: the documents section renders from real archive rows, and only the ones
+/// published at or before now.
+///
+/// The archive is opened, two documents are inserted through its own `insert`,
+/// and one of them is published an hour in the future. A page rendered now shows
+/// the past one and not the future one — which is the point-in-time rule, tested
+/// over a socket rather than against a fixture that skips the query.
+#[tokio::test]
+async fn documents_render_from_the_archive_and_respect_as_of() {
+    let config = AppConfig::load(&[
+        "config/strategy.toml",
+        "config/risk.toml",
+        "config/instruments.toml",
+        "config/venues.toml",
+        "config/fx.toml",
+    ])
+    .expect("the shipped config must load");
+
+    let (_dir, archive) = archive_with_documents().await;
+
+    // A finished run is all the report contributes to a page: its decisions
+    // carry no headline or score, because those come from the publisher, not
+    // from the report (SS-71).
+    let report = SessionReport {
+        venue: "XCSE".into(),
+        decisions: vec![],
+        orders: vec![],
+        positions: vec![],
+        closed_positions: vec![],
+        realised_pnl_base: 0.0,
+        unrealised_pnl_base: 0.0,
+        base_currency: "DKK".into(),
+        latency: None,
+        competing_signals: vec![],
+    };
+
+    let (pages, rows) = build_pages(&config, &report, Some(&archive))
+        .await
+        .expect("build the company pages from the real archive");
+
+    let page = pages
+        .get("XCSE.NOVO-B")
+        .expect("the configured universe holds NOVO-B");
+    assert_eq!(page.documents.len(), 1, "only the past document");
+    assert!(page.archive_attached, "an attached archive must say so");
+    let row = rows
+        .iter()
+        .find(|row| row.id == "XCSE.NOVO-B")
+        .expect("NOVO-B is in the configured universe");
+    assert_eq!(
+        row.document_count,
+        Some(1),
+        "the list counts archived documents"
+    );
+
+    let mut handle = one_company_handle();
+    handle.documents = Some(Arc::new(archive));
+    handle.company_pages = pages;
+    handle.company_rows = rows;
+
+    let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(&mut stream, "/company/XCSE.NOVO-B").await;
+    let rendered = read_until(stream, Duration::from_secs(2), "</body></html>").await;
+
+    assert_eq!(
+        document_rows(&rendered),
+        1,
+        "exactly one row is rendered: {rendered}"
+    );
+    assert!(
+        rendered.contains("Q3 interim report"),
+        "the archived row: {rendered}"
+    );
+    assert!(
+        rendered.contains("revenue grew in the quarter"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("tomorrows announcement"),
+        "a document published after now must not appear: {rendered}"
+    );
+    assert!(
+        !rendered.contains("no document archive is attached"),
+        "an attached archive must not render the unattached gap: {rendered}"
+    );
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// The document titles a rendered page carries, by parsing its own table.
+///
+/// Counting rather than `contains`, because the as-of assertion is a claim about
+/// *how many* rows the query returned. A `contains` check would still pass if
+/// both documents were rendered.
+/// How many document rows a rendered page carries.
+///
+/// Counting the `/document/` links rather than `contains` on a title, because
+/// the as-of assertion is a claim about *how many* rows the query returned: a
+/// `contains` check would still pass if both documents were rendered.
+fn document_rows(page: &str) -> usize {
+    page.matches("href=\"/document/").count()
+}
+
+/// The hash on a document row links to the stored text, which is served as
+/// `text/plain` so a hostile body is displayed rather than parsed.
+#[tokio::test]
+async fn the_hash_links_to_the_stored_text() {
+    let (_dir, archive) = archive_with_documents().await;
+    let stored = archive
+        .documents_for("XCSE.NOVO-B", Utc::now(), 10)
+        .await
+        .expect("read the archived documents");
+    let stored = stored.first().expect("the old document is archived");
+
+    let mut handle = one_company_handle();
+    handle.documents = Some(Arc::new(archive));
+    handle
+        .company_pages
+        .get_mut("XCSE.NOVO-B")
+        .unwrap()
+        .documents = vec![DocumentRow {
+        title: stored.title.clone(),
+        sources: stored.sources.clone(),
+        published_at: stored.published_at,
+        fetched_at: stored.fetched_at,
+        content_hash: stored.content_hash.clone(),
+        url: stored.url.clone(),
+        snippet: stored.plain_text.chars().take(240).collect(),
+    }];
+
+    let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(&mut stream, "/company/XCSE.NOVO-B").await;
+    let page = read_until(stream, Duration::from_secs(2), "</body></html>").await;
+    assert!(
+        page.contains(&format!("href=\"/document/{}\"", stored.content_hash)),
+        "the hash links to the stored text: {page}"
+    );
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(
+        &mut stream,
+        &format!("{DOCUMENT_PATH_PREFIX}{}", stored.content_hash),
+    )
+    .await;
+    let text = read_until(stream, Duration::from_secs(2), "quarter").await;
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(text.contains("text/plain"), "served as text: {text}");
+    assert!(
+        text.contains("revenue grew in the quarter"),
+        "the stored text: {text}"
+    );
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// A hash nobody archived is a broken link, which is a 404 and not an empty
+/// body: an empty 200 would render as a document with nothing in it.
+#[tokio::test]
+async fn an_unknown_document_hash_is_a_404() {
+    let (_dir, archive) = archive_with_documents().await;
+    let mut handle = one_company_handle();
+    handle.documents = Some(Arc::new(archive));
+
+    let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(
+        &mut stream,
+        &format!("{DOCUMENT_PATH_PREFIX}{}", "0".repeat(64)),
+    )
+    .await;
+    let response = read_until(stream, Duration::from_secs(2), "\r\n\r\n").await;
+    assert!(
+        response.contains("404"),
+        "an unknown hash must 404: {response}"
+    );
+    assert!(
+        response.contains("no archived document with hash"),
+        "and it says why: {response}"
+    );
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// With no archive attached, the document route says so rather than pretending
+/// an empty archive is an attached one.
+#[tokio::test]
+async fn without_an_archive_the_document_route_says_so() {
+    let (bind, shutdown_tx, serving) = start_server(Some(one_company_handle())).await;
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(
+        &mut stream,
+        &format!("{DOCUMENT_PATH_PREFIX}{}", "a".repeat(64)),
+    )
+    .await;
+    let response = read_until(stream, Duration::from_secs(2), "\r\n\r\n").await;
+    assert!(response.contains("404"), "{response}");
+    assert!(
+        response.contains("no document archive is attached"),
+        "{response}"
+    );
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// AC2: a decision the publisher emitted carries its headline, and the page
+/// shows it. This is the section SS-68 left as a named gap.
+#[tokio::test]
+async fn a_published_headline_reaches_the_page() {
+    let ring = Arc::new(rust_news_trading_poc::company::events::EventRing::new());
+    ring.record(&EngineEvent::decision(
+        "NOVO-B",
+        Uuid::nil(),
+        "SIGNAL_OK",
+        "sentiment POSITIVE",
+        true,
+        Some("company beats earnings expectations".to_string()),
+    ));
+
+    let mut handle = one_company_handle();
+    handle.events = Some(ring);
+    let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(&mut stream, "/company/XCSE.NOVO-B").await;
+    let page = read_until(stream, Duration::from_secs(2), "</body></html>").await;
+
+    assert!(
+        page.contains("company beats earnings expectations"),
+        "the publisher's headline: {page}"
+    );
+    // Score and per-event decision time stay gaps, because nothing produces them.
+    assert!(page.contains("SS-71"), "{page}");
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// AC2: an event the publisher scored shows its headline, its score and its
+/// measured decision time on the company page.
+///
+/// The ring is the page's own bounded subscriber of the engine's publisher
+/// (SS-71): record what a run published, render the page from it, and assert
+/// the numbers the row carries appear on the wire.
+#[tokio::test]
+async fn a_scored_decision_shows_headline_score_and_decision_time() {
+    let ring = Arc::new(rust_news_trading_poc::company::events::EventRing::new());
+    let event = EngineEvent::scored_decision(
+        "NOVO-B",
+        Uuid::new_v4(),
+        "SIGNAL_OK",
+        "sentiment POSITIVE",
+        true,
+        Some("Novo beats earnings".into()),
+        Some(rust_news_trading_poc::scoring::Score {
+            event_id: Uuid::nil(),
+            p_edge: 0.62,
+            expected_net_bps: 24.5,
+            confidence: 0.71,
+            event_type: rust_news_trading_poc::briefing::EventType::EarningsBeat,
+            subject_is_ticker: true,
+            model_version: "rules".into(),
+            briefing_hash: "sha256:9f86d081884c7d65".into(),
+            latency_us: 812,
+        }),
+        1_234,
+    );
+    ring.record(&event);
+
+    let rows = ring.recent("NOVO-B", 50);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].headline.as_deref(), Some("Novo beats earnings"));
+    assert_eq!(rows[0].score.as_ref().map(|s| s.p_edge), Some(0.62));
+    assert_eq!(rows[0].decision_us, Some(1_234));
+
+    let mut page = novo_page();
+    page.decisions = rows;
+
+    let html = rust_news_trading_poc::company::render_company_page(&page);
+    assert!(
+        html.contains("Novo beats earnings"),
+        "the headline escapes onto the page: {html}"
+    );
+    assert!(html.contains("p_edge 0.6200"), "the score renders: {html}");
+    // 1_234 us is at or above a millisecond, so the page renders milliseconds.
+    assert!(
+        html.contains("1.23 ms"),
+        "the decision time renders: {html}"
+    );
+    assert!(
+        html.contains("earnings_beat"),
+        "the event class is snake_case: {html}"
+    );
+}
+
+/// AC5: a slow page subscriber never blocks the publisher.
+///
+/// The publisher is a bounded drop-oldest ring and `publish` returns without
+/// waiting, so the property is structural rather than observed. What this test
+/// adds is the page's side of it: with a ring attached and nobody draining a
+/// subscriber, every published event still goes out and the page stays bounded.
+#[tokio::test]
+async fn a_slow_page_subscriber_never_blocks_the_publisher() {
+    let ring = Arc::new(rust_news_trading_poc::company::events::EventRing::new());
+    let mut handle = one_company_handle();
+    let publisher = handle.publisher.clone();
+    handle.events = Some(Arc::clone(&ring));
+    // A subscriber that never reads, which is what a slow page is.
+    let _idle = publisher.subscribe();
+
+    let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
+
+    for i in 0..2_000 {
+        let event = EngineEvent::decision(
+            "NOVO-B",
+            Uuid::nil(),
+            "SIGNAL_OK",
+            format!("event {i}"),
+            true,
+            Some(format!("headline {i}")),
+        );
+        // The publisher is fed first and the ring second, which is the order the
+        // binary uses: the engine never waits for the ring, so a ring that fell
+        // behind would delay nothing but its own page.
+        publisher.publish(event.clone());
+        ring.record(&event);
+    }
+    assert_eq!(publisher.published(), 2_000, "every event went out");
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    get(&mut stream, "/company/XCSE.NOVO-B").await;
+    let page = read_until(stream, Duration::from_secs(5), "</body></html>").await;
+    assert!(page.contains("200 OK"), "the page still answers: {page}");
+    assert!(
+        page.contains("headline 1999"),
+        "and it shows the latest event: {page}"
+    );
 
     let _ = shutdown_tx.send(());
     serving
@@ -361,6 +793,20 @@ async fn hostile_text_is_escaped_over_the_wire() {
         detail: "<img src=x onerror=alert(1)>".into(),
         signal_buy: false,
         order_placed: false,
+        headline: None,
+        score: None,
+        decision_us: None,
+        emitted_at_ms: None,
+    });
+    // A document's title and text are both source data and equally hostile.
+    page.documents.push(DocumentRow {
+        title: "\"><script>alert(1)</script>".into(),
+        sources: vec!["announcements".into()],
+        published_at: Some(Utc::now()),
+        fetched_at: Utc::now(),
+        content_hash: "d".repeat(64),
+        url: "https://example.invalid/doc".into(),
+        snippet: "<img src=x onerror=alert(1)> real text".into(),
     });
 
     let mut pages = HashMap::new();
@@ -370,6 +816,8 @@ async fn hostile_text_is_escaped_over_the_wire() {
     let handle = ViewHandle {
         state: Arc::new(ViewState::empty()),
         publisher: EventPublisher::new(),
+        documents: None,
+        events: None,
         company_pages: pages,
         company_rows: vec![row],
         rendered_at: Utc::now(),
@@ -416,6 +864,8 @@ async fn a_closed_position_shows_its_realised_pnl() {
     let handle = ViewHandle {
         state: Arc::new(ViewState::empty()),
         publisher: EventPublisher::new(),
+        documents: None,
+        events: None,
         company_pages: pages,
         company_rows: vec![novo_row()],
         rendered_at: Utc::now(),

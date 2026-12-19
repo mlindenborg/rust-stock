@@ -16,13 +16,19 @@
 //!
 //! - **identity** — from `config/instruments.toml`, so it is real.
 //! - **briefing** — from the briefing store via SS-42's renderer, so it is real.
-//! - **documents** — SS-66 (the raw document archive) is unbuilt. The section
-//!   renders `NOT-AVAILABLE: SS-66` and stays empty.
-//! - **events and scores** — the session report carries decisions with reason
-//!   codes. It does not carry a headline, a score, or a per-event decision
-//!   time, and nothing in `Engine::run`'s audit trail is reachable from the
-//!   page path, so those three render as named gaps rather than being
-//!   fabricated from the decision's `detail` string.
+//! - **documents** — from the raw document archive (SS-66) through
+//!   `documents_for(instrument, rendered_at, 50)`. The archive is append-only
+//!   and stamps `published_at` from the source, so a page rendered at T shows
+//!   only what was published at or before T. That is the same point-in-time
+//!   rule the archive enforces, inherited rather than restated.
+//! - **events and scores** — from the engine's publisher (SS-37) through
+//!   [`crate::company::events::EventRing`], the page's own bounded subscriber.
+//!   Every decision the engine publishes carries a headline, a reason code, the
+//!   `Score` the backend produced and that event's measured receive-to-decision
+//!   time (SS-71), and the section renders all of them. A row that carries none
+//!   of those — a decision read from the finished session report, which has no
+//!   score to give — says which of them it is missing rather than leaving a
+//!   blank cell.
 //! - **position and realised P&L** — the session report's own numbers.
 //! - **playground link** — SS-41 is unbuilt, so there is nothing to link to and
 //!   the section says so instead of rendering a link that 404s.
@@ -40,6 +46,8 @@
 //! that produced its data, so holding a reference to a borrow of either would be
 //! impossible. It also means the rendering tests construct their own input
 //! rather than having to drive an engine to get a row.
+
+pub mod events;
 
 use std::fmt::Write as _;
 
@@ -107,9 +115,9 @@ impl CompanyRow {
 
 /// One decision, as the page can show it.
 ///
-/// What the session report actually carries. Anything it does not carry is not
-/// on this struct at all, so the page cannot render a field the run never
-/// produced.
+/// What the session report actually carries, plus what the publisher adds.
+/// Anything neither carries is not on this struct at all, so the page cannot
+/// render a field the run never produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionRow {
     /// The ticker the decision was about.
@@ -122,6 +130,29 @@ pub struct DecisionRow {
     pub signal_buy: bool,
     /// Whether an order was actually submitted for this event.
     pub order_placed: bool,
+    /// The event's headline, when the log carried one.
+    ///
+    /// `None` on the session-report path, which has no headline to give. It is
+    /// `Some` on the publisher path, whose `EngineEventKind::Decision` carries
+    /// one.
+    pub headline: Option<String>,
+    /// The `Score` the backend produced for this event (SS-71).
+    ///
+    /// `None` in two cases, and they are different: an event the gates refused
+    /// is never scored at all, so the publisher carries no score for it; and a
+    /// row read from the finished session report has no score to give because
+    /// the report predates the publisher. Neither means "no edge", which is a
+    /// score of zero, so the page renders the absence rather than a zero.
+    pub score: Option<crate::scoring::Score>,
+    /// This event's receive-to-decision time, in microseconds (SS-71).
+    ///
+    /// The engine's own monotonic measurement of the whole decision, scoring
+    /// included — not a browser round trip and not a session percentile.
+    pub decision_us: Option<u64>,
+    /// When the engine emitted it, epoch milliseconds. `None` on the report
+    /// path, which is built from a finished run and carries no per-decision
+    /// timestamp.
+    pub emitted_at_ms: Option<i64>,
 }
 
 /// One open position, as the page can show it.
@@ -137,6 +168,33 @@ pub struct PositionRow {
     pub mark_price: f64,
     /// The mid, shown beside the mark so the spread cost stays visible.
     pub last_mid: f64,
+}
+
+/// One archived document, as the page shows it.
+///
+/// A borrowing-free copy of [`crate::persistence::StoredDocument`], for the same
+/// reason every other row here is one: the page renders long after the run
+/// that produced its data.
+///
+/// `published_at` is the source's timestamp and is never the fetch time. A
+/// document the source gave no timestamp for is excluded by the archive's own
+/// query, so it cannot appear here with an invented date.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentRow {
+    /// The document's title.
+    pub title: String,
+    /// Every registered source that has carried this exact content.
+    pub sources: Vec<String>,
+    /// Publication time from the source.
+    pub published_at: Option<DateTime<Utc>>,
+    /// When we stored it. Ours, not the source's.
+    pub fetched_at: DateTime<Utc>,
+    /// SHA-256 of the text, hex. The handle the archive stores it under.
+    pub content_hash: String,
+    /// Where the first source carried it.
+    pub url: String,
+    /// A short prefix of the stored text, escaped at render time.
+    pub snippet: String,
 }
 
 /// One closed position, with the realised result.
@@ -162,8 +220,19 @@ pub struct CompanyPage {
     pub row: CompanyRow,
     /// The rendered briefing section, or `None` when there is no briefing.
     pub briefing_html: Option<String>,
-    /// How many documents the archive holds. `None` when it does not exist yet.
-    pub document_count: Option<usize>,
+    /// The archived documents, newest publication first.
+    ///
+    /// Empty means either of two different things, and [`Self::archive_attached`]
+    /// says which: an attached archive that holds nothing published at or before
+    /// `rendered_at` for this instrument, or no archive attached at all. A page
+    /// that rendered both as one sentence would claim an as-of query ran when it
+    /// did not.
+    pub documents: Vec<DocumentRow>,
+    /// Whether a document archive was attached when this page was built.
+    ///
+    /// `false` means the caller passed no `--archive`, so nothing was read and
+    /// nothing can be claimed about what the archive holds.
+    pub archive_attached: bool,
     /// Decisions in order, with reason codes.
     pub decisions: Vec<DecisionRow>,
     /// Open position, if any.
@@ -205,16 +274,97 @@ fn render_gap(heading: &str, label: &str, owner: &str) -> String {
     format!("<h2>{heading}</h2>\n<p class=\"samples\">NOT-AVAILABLE: {label} {DOT} {owner}</p>\n")
 }
 
+/// How much of a document's text the page shows.
+///
+/// A truncation, never a summary: a summary is an opinion about the document,
+/// and a page that shows one cannot be checked against the archive. The full
+/// text stays in the archive under the content hash, and the row says so rather
+/// than pretending the prefix is the document.
+const DOCUMENT_SNIPPET_CHARS: usize = 240;
+
 /// Render the documents section.
-fn render_documents_section(count: Option<usize>) -> String {
-    match count {
-        Some(0) => "<h2>Documents</h2>\n<p class=\"samples\">no documents archived for this instrument</p>\n".to_string(),
-        Some(n) => format!(
-            "<h2>Documents</h2>\n<p class=\"samples\">{n} document(s) archived</p>\n"
-        ),
-        // SS-66 does not exist yet, so there is no count to show and none to fake.
-        None => render_gap("Documents", "no document archive is built", "SS-66"),
+///
+/// Every field comes from the archive, and every string is escaped: a document
+/// title is source data, which is attacker-controlled in principle.
+fn render_documents_section(documents: &[DocumentRow], attached: bool) -> String {
+    let mut page = String::with_capacity(2_048);
+    page.push_str("<h2>Documents</h2>\n");
+    if !attached {
+        // Nothing was read, so nothing is claimed. "No archive attached" and
+        // "no documents" are different states and saying either for the other
+        // is a claim the run never made.
+        page.push_str(
+            "<p class=\"samples\">no document archive is attached to this endpoint \
+             {DOT} start it with --archive PATH to read one</p>\n",
+        );
+        return page;
     }
+    if documents.is_empty() {
+        // An explicit empty state, the same shape as SS-68's: "nothing archived
+        // yet" is a claim about the archive, and a blank table would read as a
+        // rendering failure.
+        page.push_str(
+            "<p class=\"samples\">no documents published for this instrument at or before now</p>\n",
+        );
+        return page;
+    }
+
+    page.push_str(
+        "<table><thead><tr><th>published</th><th>title</th><th>source</th>\n\
+         <th>fetched</th><th>hash</th><th>text</th></tr></thead><tbody>\n",
+    );
+    for document in documents {
+        let published = match document.published_at {
+            Some(at) => at.format("%Y-%m-%d %H:%M").to_string(),
+            // The archive's query never returns a row without one, so this arm
+            // is unreachable in practice and says so rather than rendering a
+            // plausible date.
+            None => "\u{2014}".to_string(),
+        };
+        // The link goes to the stored text, keyed on the content hash. The hash
+        // is escaped like every other string that reaches the document: it is a
+        // value from the database, and a database is a place hostile text can
+        // end up.
+        let href = escape_html(&format!("/document/{}", document.content_hash));
+        let _ = writeln!(
+            page,
+            "<tr><td>{published}</td><td class=\"detail\">{title}</td>\n\
+             <td>{sources}</td><td>{fetched}</td><td class=\"hash\">\
+             <a href=\"{href}\">{hash}</a></td>\n\
+             <td class=\"detail\">{snippet}</td></tr>",
+            title = escape_html(&document.title),
+            sources = escape_html(&document.sources.join(", ")),
+            fetched = document.fetched_at.format("%Y-%m-%d %H:%M"),
+            hash = escape_html(&document.content_hash),
+            snippet = escape_html(&snippet_of(document)),
+        );
+    }
+    page.push_str("</tbody></table>\n");
+    let _ = write!(
+        page,
+        "<p class=\"samples\">{} document(s), newest publication first {DOT} the text is \
+          truncated to {DOCUMENT_SNIPPET_CHARS} characters and the hash links to the \
+          stored text in full</p>",
+        documents.len()
+    );
+    page.push('\n');
+    page
+}
+
+/// A prefix of the stored text, on a character boundary.
+///
+/// `.chars` rather than a byte slice, because a document's text is not
+/// guaranteed to be ASCII and slicing mid-codepoint is a panic on the render
+/// path of a page fed by source data.
+fn snippet_of(document: &DocumentRow) -> String {
+    let text = document.snippet.trim();
+    if text.chars().count() <= DOCUMENT_SNIPPET_CHARS {
+        return text.to_string();
+    }
+    text.chars()
+        .take(DOCUMENT_SNIPPET_CHARS)
+        .collect::<String>()
+        + "\u{2026}"
 }
 
 /// Render the identity section.
@@ -246,11 +396,13 @@ fn render_identity_section(row: &CompanyRow) -> String {
     page
 }
 
-/// Render the events section: decisions, with reason codes.
+/// Render the events section: decisions, with reason codes and scores.
 ///
-/// Only what the session report carries. Headline, score and per-event
-/// decision time are named as gaps rather than derived from the detail string,
-/// because a detail string is prose the evaluator wrote and not a measurement.
+/// Every field comes from the engine's publisher or from the session report,
+/// and nothing is derived from the detail string: a detail string is prose the
+/// evaluator wrote and not a measurement, and a score nobody computed is a score
+/// nobody can check. What a row does not carry shows as an em dash, with the
+/// reason the footer states — never as a zero, which would read as "no edge".
 fn render_events_section(decisions: &[DecisionRow]) -> String {
     let mut page = String::new();
     page.push_str("<h2>Recent events and scores</h2>\n");
@@ -260,16 +412,35 @@ fn render_events_section(decisions: &[DecisionRow]) -> String {
         );
     } else {
         page.push_str(
-            "<table><thead><tr><th>action</th><th>code</th><th>detail</th>\
+            "<table><thead><tr><th>at</th><th>action</th><th>headline</th>\
+             <th>code</th><th>detail</th><th>score</th><th>decision</th>\
              <th>ordered</th></tr></thead><tbody>\n",
         );
         for decision in decisions {
             let action = if decision.signal_buy { "BUY" } else { "NO-BUY" };
+            let at = match decision.emitted_at_ms {
+                Some(ms) => DateTime::from_timestamp_millis(ms)
+                    // A timestamp that does not convert is not rendered as a
+                    // guess: the row keeps its decision and loses its clock.
+                    .map(|at| at.format("%H:%M:%S").to_string())
+                    .unwrap_or_else(|| "\u{2014}".to_string()),
+                None => "\u{2014}".to_string(),
+            };
+            let headline = decision
+                .headline
+                .as_deref()
+                .map(escape_html)
+                // A decision from the session-report path has no headline to
+                // show, and the absence is stated rather than left blank.
+                .unwrap_or_else(|| "<span class=\"samples\">not recorded</span>".to_string());
+            let score = render_score(decision.score.as_ref());
+            let decision_time = render_decision_time(decision.decision_us);
             let _ = writeln!(
                 page,
-                "<tr class=\"{}\"><td class=\"action\">{action}</td>\
-                 <td class=\"code\">{code}</td><td class=\"detail\">{detail}</td>\
-                 <td>{ordered}</td></tr>",
+                "<tr class=\"{}\"><td>{at}</td><td class=\"action\">{action}</td>\n\
+                 <td class=\"detail\">{headline}</td><td class=\"code\">{code}</td>\n\
+                 <td class=\"detail\">{detail}</td><td class=\"score\">{score}</td>\n\
+                 <td>{decision_time}</td><td>{ordered}</td></tr>",
                 if decision.signal_buy { "buy" } else { "no-buy" },
                 code = escape_html(&decision.reason_code),
                 detail = escape_html(&decision.detail),
@@ -279,10 +450,52 @@ fn render_events_section(decisions: &[DecisionRow]) -> String {
         page.push_str("</tbody></table>\n");
     }
     page.push_str(
-        "<p class=\"samples\">headline, score and per-event decision time are not recorded on \
-         this path</p>\n",
+        "<p class=\"samples\">score and decision time come from the engine's publisher \
+          (SS-71): p_edge {DOT} expected net bps {DOT} confidence {DOT} event class, and \
+          the measured receive-to-decision time in microseconds. An em dash means the row \
+          came from the session report, which carries a reason code and nothing else</p>\n",
     );
     page
+}
+
+/// The score's numbers, or an em dash when the row carries none.
+///
+/// No string from the score is rendered except the event class: the model
+/// version and the briefing hash are provenance for a replay, not something a
+/// page shows. The class is the one exception and it needs no escaping — it is
+/// a closed enum in `briefing` whose `Display` is a fixed snake-case name from
+/// `as_str`, not a string anyone typed, so there is no attacker-controlled
+/// character in it.
+fn render_score(score: Option<&crate::scoring::Score>) -> String {
+    let Some(score) = score else {
+        return "\u{2014}".to_string();
+    };
+    format!(
+        "p_edge {:.4} {DOT} {:.2} bps {DOT} conf {:.4} {DOT} {}",
+        score.p_edge,
+        score.expected_net_bps,
+        score.confidence,
+        // The event class is the part of a score a reader can act on: a p_edge
+        // of 0.7 on an earnings beat and on a macro note are different events.
+        score.event_type
+    )
+}
+
+/// The measured decision time, in the unit a human reads.
+///
+/// Microseconds below a millisecond, because that is where the spec's target is
+/// (receive to decision), and milliseconds above it, because 12,000 µs is not a
+/// number anyone reads.
+fn render_decision_time(decision_us: Option<u64>) -> String {
+    let Some(us) = decision_us else {
+        return "\u{2014}".to_string();
+    };
+    if us < 1_000 {
+        format!("{us} us")
+    } else {
+        let millis = f64::from(u32::try_from(us).unwrap_or(u32::MAX)) / 1_000.0;
+        format!("{millis:.2} ms")
+    }
 }
 
 /// Render the position and P&L section.
@@ -370,6 +583,7 @@ pub fn render_company_page(view: &CompanyPage) -> String {
          .buy .action{color:#1a7f37;font-weight:600}\
          .fill .action{color:#8250df;font-weight:600}\
          .detail{white-space:normal;max-width:32rem}\
+         .hash{white-space:normal;word-break:break-all;font-size:.7rem}\
          .samples{font-size:.7rem;opacity:.65}\
          </style></head><body>\n",
     );
@@ -416,7 +630,10 @@ pub fn render_company_page(view: &CompanyPage) -> String {
         )),
     }
 
-    page.push_str(&render_documents_section(view.document_count));
+    page.push_str(&render_documents_section(
+        &view.documents,
+        view.archive_attached,
+    ));
     page.push_str(&render_events_section(&view.decisions));
     render_position_section(&mut page, view);
 
@@ -512,12 +729,186 @@ pub fn render_companies(rows: &[CompanyRow], rendered_at: DateTime<Utc>) -> Stri
     }
 
     page.push_str("</tbody></table>\n");
-    page.push_str(
-        "<p class=\"samples\">documents appear once the raw document archive (SS-66) is \
-         built</p>\n",
-    );
+    // No footer: the column shows a count when an archive is attached and an em
+    // dash when it is not, which is the same convention the ISIN and last-event
+    // columns use. A line explaining an unbuilt archive is a claim about a
+    // caller that has since started attaching one.
     page.push_str("</body></html>\n");
     page
+}
+
+/// How many archived documents one page carries (SS-70 / C1).
+///
+/// The ticket's number. A page is built once at startup and held in memory for
+/// the life of the server, so the bound is a memory decision as much as a
+/// display one.
+pub const DOCUMENTS_PER_PAGE: u32 = 50;
+
+/// Build one page and one list row per configured instrument (SS-70 / C1).
+///
+/// This is the caller SS-68 never had: the renderers and the routes shipped and
+/// nothing built a `CompanyPage`, so every company route 404'd.
+///
+/// ## Why the documents are read once, here, and not per request
+///
+/// The page is an immutable snapshot like every other section on it. Reading
+/// the archive per request would put a database on the render path and would
+/// make two renders of the same page different, which would make any test that
+/// asserts on one a flake. The cost is that a document archived *after* startup
+/// does not appear until the view is restarted, and the page says when it was
+/// rendered so the age is visible rather than implied.
+///
+/// ## Why it lives here rather than in the binary
+///
+/// It is page assembly, and it takes an archive and a finished run. Keeping it
+/// in `main.rs` would put the one thing this story needs tested behind a
+/// binary: an integration test cannot call it, so the as-of query would be
+/// asserted against a hand-written row instead of against the archive. Living
+/// here costs one dependency on the demo runner's report type and buys the test
+/// that proves the point-in-time rule.
+///
+/// ## What stays a named gap
+///
+/// `briefing_html` is `None`: this path has no briefing store to render from,
+/// and SS-68's D16 records why. The page renders the gap rather than faking a
+/// briefing, which is the same rule SS-68 shipped.
+///
+/// # Errors
+///
+/// When the archive cannot be read for an instrument. A page that rendered
+/// anyway would show an empty archive the caller never managed to read.
+pub async fn build_pages(
+    config: &crate::config::AppConfig,
+    report: &crate::sim::SessionReport,
+    archive: Option<&crate::persistence::DocumentArchive>,
+) -> Result<
+    (
+        std::collections::HashMap<String, CompanyPage>,
+        Vec<CompanyRow>,
+    ),
+    anyhow::Error,
+> {
+    let rendered_at = chrono::Utc::now();
+    let mut rows = Vec::with_capacity(config.instruments.len());
+    let mut pages = std::collections::HashMap::with_capacity(config.instruments.len());
+
+    for instrument in &config.instruments {
+        // The page's key is the instrument identity's own `Display`, so the
+        // href a row builds and the key the route looks up cannot drift.
+        let id = format!("{}.{}", instrument.exchange, instrument.symbol);
+        let ticker = instrument.symbol.clone();
+
+        let documents: Vec<DocumentRow> = match archive {
+            Some(archive) => archive
+                .documents_for(&id, rendered_at, DOCUMENTS_PER_PAGE)
+                .await
+                .map_err(|e| anyhow::anyhow!("cannot read documents for {id}: {e}"))?
+                .into_iter()
+                .map(|stored| DocumentRow {
+                    // A prefix rather than the whole text: a filing can be
+                    // hundreds of kilobytes and the page shows 50 of them. The
+                    // hash links to the full text, which is the archive's own
+                    // identity for it.
+                    snippet: stored
+                        .plain_text
+                        .chars()
+                        .take(DOCUMENT_SNIPPET_CHARS)
+                        .collect(),
+                    sources: stored.sources,
+                    published_at: stored.published_at,
+                    fetched_at: stored.fetched_at,
+                    content_hash: stored.content_hash,
+                    title: stored.title,
+                    url: stored.url,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let decisions: Vec<DecisionRow> = report
+            .decisions
+            .iter()
+            // The report is single-venue (`SessionReport::venue`), so the ticker
+            // is the whole match. A universe spanning four venues is the engine's
+            // concern, not the page's: this path reports one run.
+            .filter(|line| line.symbol.as_str() == ticker)
+            .map(|line| {
+                // The session report carries no headline, no timestamp and no
+                // score, so all three are `None` here rather than invented. The
+                // live ring replaces this list at render time when one is
+                // attached, and the publisher carries all three (SS-71).
+                DecisionRow {
+                    symbol: ticker.clone(),
+                    reason_code: line.reason_code.clone(),
+                    detail: line.detail.clone(),
+                    signal_buy: line.signal_buy,
+                    order_placed: line.order_placed,
+                    headline: None,
+                    score: None,
+                    decision_us: None,
+                    emitted_at_ms: None,
+                }
+            })
+            .collect();
+
+        let position: Option<PositionRow> = report
+            .positions
+            .iter()
+            .find(|line| line.symbol.as_str() == ticker)
+            .map(|line| PositionRow {
+                symbol: ticker.clone(),
+                quantity: line.quantity,
+                entry_price: line.entry_price,
+                mark_price: line.mark_price,
+                last_mid: line.last_mid,
+            });
+
+        let closed: Vec<ClosedPositionRow> = report
+            .closed_positions
+            .iter()
+            .filter(|line| line.symbol.as_str() == ticker)
+            .map(|line| ClosedPositionRow {
+                symbol: ticker.clone(),
+                quantity: line.quantity,
+                net_pnl: line.net_pnl,
+                currency: line.currency.clone(),
+                reason_code: line.reason_code.clone(),
+            })
+            .collect();
+
+        let row = CompanyRow {
+            id: id.clone(),
+            ticker,
+            venue: instrument.exchange.clone(),
+            name: instrument.name.clone(),
+            currency: Some(instrument.currency.clone()),
+            isin: None,
+            briefing_as_of: None,
+            has_briefing: false,
+            document_count: archive.as_ref().map(|_| documents.len()),
+            last_event_at: None,
+        };
+        pages.insert(
+            id,
+            CompanyPage {
+                row: row.clone(),
+                briefing_html: None,
+                documents,
+                archive_attached: archive.is_some(),
+                decisions,
+                position,
+                closed,
+                base_currency: Some(report.base_currency.clone()),
+                realised_pnl_base: Some(report.realised_pnl_base),
+                unrealised_pnl_base: Some(report.unrealised_pnl_base),
+                briefing_stale: false,
+                rendered_at,
+            },
+        );
+        rows.push(row);
+    }
+
+    Ok((pages, rows))
 }
 
 #[cfg(test)]
@@ -543,7 +934,7 @@ mod tests {
         CompanyPage {
             row: rows,
             briefing_html: None,
-            document_count: None,
+            documents: Vec::new(),
             decisions: Vec::new(),
             position: None,
             closed: Vec::new(),
@@ -551,7 +942,61 @@ mod tests {
             realised_pnl_base: None,
             unrealised_pnl_base: None,
             briefing_stale: false,
+            // An attached archive is the common case in these tests, because
+            // the section they exercise is the one that renders its rows. The
+            // unattached state has its own test rather than being this default.
+            archive_attached: true,
             rendered_at: Utc::now(),
+        }
+    }
+
+    fn decision(buy: bool) -> DecisionRow {
+        DecisionRow {
+            symbol: "NOVO-B".into(),
+            reason_code: "SIGNAL_OK".into(),
+            detail: "sentiment POSITIVE".into(),
+            signal_buy: buy,
+            order_placed: true,
+            headline: None,
+            score: None,
+            decision_us: None,
+            emitted_at_ms: None,
+        }
+    }
+
+    /// A decision as the publisher carries one: scored, timed, and with a headline.
+    ///
+    /// The shapes are the rules backend's own, which is what a run against the
+    /// shipped config produces.
+    fn scored_decision(buy: bool) -> DecisionRow {
+        DecisionRow {
+            headline: Some("company beats earnings expectations".into()),
+            score: Some(crate::scoring::Score {
+                event_id: uuid::Uuid::nil(),
+                p_edge: 0.62,
+                expected_net_bps: 24.5,
+                confidence: 0.71,
+                event_type: crate::briefing::EventType::EarningsBeat,
+                subject_is_ticker: true,
+                model_version: "rules".into(),
+                briefing_hash: "sha256:9f86d081884c7d65".into(),
+                latency_us: 812,
+            }),
+            decision_us: Some(1_234),
+            emitted_at_ms: Some(1_700_000_000_000),
+            ..decision(buy)
+        }
+    }
+
+    fn document(title: &str, published: DateTime<Utc>) -> DocumentRow {
+        DocumentRow {
+            title: title.to_string(),
+            sources: vec!["announcements".into()],
+            published_at: Some(published),
+            fetched_at: published + Duration::minutes(5),
+            content_hash: "a".repeat(64),
+            url: "https://example.invalid/doc".into(),
+            snippet: "a filing about results".into(),
         }
     }
 
@@ -577,15 +1022,15 @@ mod tests {
         assert!(page.contains("Position and P&L"), "{page}");
         assert!(page.contains("Playground"), "{page}");
         // Named gaps, not blanks.
+        assert!(page.contains("SS-27"), "{page}");
+        assert!(page.contains("SS-41"), "{page}");
         assert!(
-            page.contains("NOT-AVAILABLE: no document archive"),
+            page.contains("no documents published for this instrument"),
             "{page}"
         );
-        assert!(page.contains("SS-66"), "{page}");
-        assert!(page.contains("no briefing yet"), "{page}");
     }
 
-    /// AC2: a briefing that does not exist is an explicit state.
+    /// A briefing that does not exist is an explicit state.
     #[test]
     fn a_missing_briefing_is_an_explicit_state() {
         let page = render_company_page(&view(row("XCSE.NOVO-B")));
@@ -640,11 +1085,29 @@ mod tests {
         hostile.name = "\"><script>alert(1)</script>".into();
         let mut page_view = view(hostile);
         page_view.decisions.push(DecisionRow {
+            headline: Some("\"><iframe src=javascript:alert(1)>".into()),
+            ..decision(true)
+        });
+        page_view.decisions.push(DecisionRow {
             symbol: "NOVO-B".into(),
             reason_code: "\"><img src=x onerror=alert(1)>".into(),
             detail: "<svg onload=alert(1)>".into(),
             signal_buy: true,
             order_placed: true,
+            headline: None,
+            score: None,
+            decision_us: None,
+            emitted_at_ms: None,
+        });
+        // A document title and its text are both source data.
+        page_view.documents.push(DocumentRow {
+            title: "\"><script>alert(1)</script>".into(),
+            sources: vec!["announcements".into()],
+            published_at: Some(Utc::now()),
+            fetched_at: Utc::now(),
+            content_hash: "b".repeat(64),
+            url: "https://example.invalid/doc".into(),
+            snippet: "<img src=x onerror=alert(1)> real text".into(),
         });
 
         let detail = render_company_page(&page_view);
@@ -711,6 +1174,167 @@ mod tests {
         assert!(page.contains("+12.5000"), "{page}");
         assert!(page.contains("TAKE_PROFIT"), "{page}");
         assert!(page.contains("DKK"), "{page}");
+    }
+
+    /// AC1: the documents section renders every field the ticket names, from
+    /// the archive rather than from a count.
+    #[test]
+    fn documents_render_every_field_the_ticket_names() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        let now = Utc::now();
+        page_view.documents.push(DocumentRow {
+            title: "Q3 interim report".into(),
+            sources: vec!["announcements".into(), "company-reports".into()],
+            published_at: Some(now - Duration::days(1)),
+            fetched_at: now,
+            content_hash: "c".repeat(64),
+            url: "https://example.invalid/doc".into(),
+            snippet: "revenue grew".into(),
+        });
+
+        let page = render_company_page(&page_view);
+        assert!(page.contains("Q3 interim report"), "{page}");
+        assert!(page.contains("announcements, company-reports"), "{page}");
+        assert!(page.contains(&"c".repeat(64)), "{page}");
+        assert!(page.contains("revenue grew"), "{page}");
+        assert!(page.contains("1 document(s)"), "{page}");
+    }
+
+    /// AC1: a document with no source timestamp renders its absence rather
+    /// than a plausible date. The archive excludes such rows from its query, so
+    /// this is a belt-and-braces assertion on the one path that could invent a
+    /// publication time.
+    /// A page with no archive attached says so, and does not claim a query ran.
+    ///
+    /// The distinction matters because both states render an empty table's worth
+    /// of nothing: one read an archive and found it empty, the other never
+    /// looked.
+    #[test]
+    fn a_page_with_no_archive_does_not_claim_one_was_read() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.archive_attached = false;
+        page_view.documents.push(document("a filing", Utc::now()));
+
+        let page = render_company_page(&page_view);
+        assert!(page.contains("no document archive is attached"), "{page}");
+        assert!(
+            !page.contains("no documents published for this instrument"),
+            "it must not claim an as-of query ran: {page}"
+        );
+    }
+
+    /// A document with no source timestamp renders its absence rather than a
+    /// plausible date. The archive excludes such rows from its query, so this
+    /// is a belt-and-braces assertion on the one path that could invent a
+    /// publication time.
+    #[test]
+    fn a_document_with_no_timestamp_gets_an_em_dash_not_a_guess() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.documents.push(DocumentRow {
+            published_at: None,
+            ..document("undated filing", Utc::now())
+        });
+
+        let page = render_company_page(&page_view);
+        assert!(
+            page.contains("undated filing"),
+            "the row is still shown: {page}"
+        );
+        assert!(
+            page.contains("\u{2014}"),
+            "and its missing date is an em dash: {page}"
+        );
+    }
+
+    /// A long text is truncated on a character boundary, never mid-codepoint.
+    ///
+    /// Slicing a `String` by bytes panics, and a document's text is source data,
+    /// so a non-ASCII title is a reachable input rather than a hypothetical.
+    #[test]
+    fn a_long_snippet_is_truncated_on_a_character_boundary() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.documents.push(DocumentRow {
+            snippet: "\u{4e2d}".repeat(400),
+            ..document("non-ascii filing", Utc::now())
+        });
+
+        let page = render_company_page(&page_view);
+        assert!(page.contains('\u{2026}'), "it is marked truncated: {page}");
+        assert!(!page.contains("<script"), "{page}");
+    }
+
+    /// The publisher carries a headline; the session report does not. Both
+    /// states are rendered, and the difference is visible rather than blank.
+    #[test]
+    fn a_headline_renders_when_the_publisher_carried_one() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.decisions.push(DecisionRow {
+            headline: Some("company beats earnings expectations".into()),
+            emitted_at_ms: Some(1_700_000_000_000),
+            ..decision(true)
+        });
+
+        let page = render_company_page(&page_view);
+        assert!(
+            page.contains("company beats earnings expectations"),
+            "{page}"
+        );
+    }
+
+    /// A decision the session report produced has no headline, and the page says
+    /// so instead of rendering an empty cell.
+    #[test]
+    fn a_missing_headline_is_stated_not_blank() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.decisions.push(decision(true));
+
+        let page = render_company_page(&page_view);
+        assert!(page.contains("not recorded"), "{page}");
+    }
+
+    /// AC2: a decision the publisher scored shows its score and its measured
+    /// decision time, and a decision from the session report — which has neither
+    /// — says so rather than rendering a zero, which would read as "no edge".
+    #[test]
+    fn a_scored_row_shows_the_score_and_the_time_an_unscored_one_says_why() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.decisions.push(scored_decision(true));
+        page_view.decisions.push(decision(false));
+
+        let page = render_company_page(&page_view);
+
+        // The scored row's numbers, and its measured time in microseconds.
+        assert!(page.contains("p_edge 0.6200"), "{page}");
+        assert!(page.contains("24.50 bps"), "{page}");
+        assert!(page.contains("conf 0.7100"), "{page}");
+        assert!(page.contains("earnings_beat"), "{page}");
+        assert!(page.contains("1.23 ms"), "{page}");
+        // The unscored row's absence, and the footer that explains it.
+        assert!(
+            page.contains("An em dash means the row came from the session report"),
+            "{page}"
+        );
+        assert!(page.contains("SS-71"), "{page}");
+    }
+
+    /// A decision time of a millisecond or more renders in milliseconds, because
+    /// 12,000 µs is not a number anyone reads, and below one it stays in µs,
+    /// because that is where the spec's target is.
+    #[test]
+    fn the_decision_time_renders_in_the_unit_a_human_reads() {
+        let mut page_view = view(row("XCSE.NOVO-B"));
+        page_view.decisions.push(DecisionRow {
+            decision_us: Some(4_200),
+            ..decision(true)
+        });
+        page_view.decisions.push(DecisionRow {
+            decision_us: Some(640),
+            ..decision(true)
+        });
+
+        let page = render_company_page(&page_view);
+        assert!(page.contains("4.20 ms"), "{page}");
+        assert!(page.contains("640 us"), "{page}");
     }
 
     /// The rows are borrowing-free copies, so two renders of the same input are

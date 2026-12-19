@@ -124,6 +124,11 @@ fn hex(bytes: &[u8]) -> String {
 ///
 /// There is no delete, no update, and no truncate method. That is not an
 /// oversight to be filled in later; it is the design (see the module docs).
+///
+/// `Debug` so a `ViewHandle` can carry one behind an `Arc` and still derive
+/// `Debug` itself: the debug output is the pool's, which names neither the
+/// documents nor the path, and that is the right amount for a log line.
+#[derive(Debug)]
 pub struct DocumentArchive {
     pool: SqlitePool,
 }
@@ -292,30 +297,93 @@ impl DocumentArchive {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
-            let sources: Vec<String> =
-                sqlx::query_scalar("SELECT source FROM document_sources WHERE content_hash = ?")
-                    .bind(row.get::<String, _>("content_hash"))
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| ArchiveError::Unavailable(format!("cannot query sources: {e}")))?;
-
-            out.push(StoredDocument {
-                content_hash: row.get("content_hash"),
-                instrument: row.get("instrument"),
-                published_at: row
-                    .get::<Option<String>, _>("published_at")
-                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-                    .map(|dt| dt.with_timezone(&Utc)),
-                fetched_at: DateTime::parse_from_rfc3339(&row.get::<String, _>("fetched_at"))
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                title: row.get("title"),
-                url: row.get("url"),
-                plain_text: row.get("plain_text"),
-                sources,
-            });
+            out.push(self.hydrate(row).await?);
         }
         Ok(out)
+    }
+
+    /// One document by its content hash, as it stood at `as_of`.
+    ///
+    /// The page links a document row to its stored text, and the archive is
+    /// keyed by content hash, so this is the query that link needs.
+    ///
+    /// `as_of` is not optional and the filter is not decoration. The page that
+    /// carries the link was rendered as of an instant, and serving text the
+    /// page could not have linked to would be a lookahead in the one place a
+    /// reader would trust the round trip: the hash, the row and the text have
+    /// to be the same document as it stood. A row whose `published_at` is later
+    /// than `as_of`, or `NULL`, answers `None` — a broken link is a 404, not a
+    /// database failure, and neither is a reason to serve the future.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError`] on a database failure.
+    pub async fn document_for(
+        &self,
+        content_hash: &str,
+        as_of: DateTime<Utc>,
+    ) -> Result<Option<StoredDocument>, ArchiveError> {
+        let rows = sqlx::query(
+            "SELECT d.content_hash, d.instrument, d.published_at, d.fetched_at,
+                    d.title, d.url, d.plain_text
+             FROM documents d
+             WHERE d.content_hash = ?
+               AND d.published_at IS NOT NULL
+               AND d.published_at <= ?
+             LIMIT 1",
+        )
+        .bind(content_hash)
+        .bind(as_of.to_rfc3339())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| ArchiveError::Unavailable(format!("cannot query document: {e}")))?;
+
+        match rows.first() {
+            Some(row) => Ok(Some(self.hydrate(row).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Turn one `documents` row into a [`StoredDocument`], joining its sources.
+    ///
+    /// Shared by both queries rather than copied: the join is what makes the
+    /// archive append-only without a `seen_in` column, and a second copy of it
+    /// is a second place for the two to drift apart.
+    ///
+    /// A row whose `fetched_at` does not parse is an error rather than "now".
+    /// The column is ours and the DDL makes it mandatory, so an unparseable
+    /// value is a corrupted row, and substituting the current time would put a
+    /// fabricated timestamp on a page fed by source data.
+    async fn hydrate(&self, row: &sqlx::sqlite::SqliteRow) -> Result<StoredDocument, ArchiveError> {
+        let content_hash = row.get::<String, _>("content_hash");
+        let sources: Vec<String> =
+            sqlx::query_scalar("SELECT source FROM document_sources WHERE content_hash = ?")
+                .bind(&content_hash)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| ArchiveError::Unavailable(format!("cannot query sources: {e}")))?;
+
+        let fetched_at = DateTime::parse_from_rfc3339(&row.get::<String, _>("fetched_at"))
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| {
+                ArchiveError::Unavailable(format!(
+                    "corrupt row {content_hash}: its fetched_at is not an RFC-3339 timestamp"
+                ))
+            })?;
+
+        Ok(StoredDocument {
+            published_at: row
+                .get::<Option<String>, _>("published_at")
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+            fetched_at,
+            instrument: row.get("instrument"),
+            title: row.get("title"),
+            url: row.get("url"),
+            plain_text: row.get("plain_text"),
+            sources,
+            content_hash,
+        })
     }
 
     /// Every source that has carried `content_hash`, for the archive's own audit.

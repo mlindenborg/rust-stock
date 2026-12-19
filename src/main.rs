@@ -16,7 +16,6 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use tokio::time::Instant;
-use uuid::Uuid;
 
 use rust_news_trading_poc::briefing::{
     BriefingProvenance, BriefingStore, BriefingText, BriefingView, FixtureHistory, HistorySource,
@@ -26,7 +25,7 @@ use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
 use rust_news_trading_poc::ingest::{IngestError, IngestPlan, RunSummary, run_with_summary};
 use rust_news_trading_poc::model::instrument::InstrumentId;
-use rust_news_trading_poc::publish::{EngineEvent, EventPublisher};
+use rust_news_trading_poc::publish::EventPublisher;
 use rust_news_trading_poc::telemetry::metric_registry::MetricRegistry;
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use rust_news_trading_poc::telemetry::server::{MetricsServerConfig, ViewHandle};
@@ -73,8 +72,15 @@ async fn main() -> Result<()> {
 
     // SS-39: `--serve-view` also implies `--sim`, and publishes the session's
     // events through W1's channel so the page has something real to show.
+    // SS-70: it also attaches the document archive and the pages' event ring.
     if let Some(addr) = cli.serve_view.as_deref() {
-        return run_serve_view(config, addr, cli.serve_duration_secs).await;
+        return run_serve_view(
+            config,
+            addr,
+            cli.serve_duration_secs,
+            cli.archive.as_deref(),
+        )
+        .await;
     }
 
     // SS-67 / D1: one nightly ingestion pass, then exit. The scheduler decides
@@ -279,7 +285,7 @@ async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) ->
 
     tracing::info!(%bind, "running demo session before serving metrics");
 
-    let (report, registry) = run_demo_session(config).await?;
+    let (report, _published, registry) = run_demo_session(config).await?;
     tracing::info!(
         decisions = report.decisions.len(),
         orders = report.orders.len(),
@@ -311,7 +317,12 @@ async fn run_serve_metrics(config: AppConfig, addr: &str, duration_secs: u64) ->
 /// What this does **not** do is make the stream live: the engine publishes
 /// nothing until T6 decouples decision from execution (README D13). The page
 /// says so, and the stream then carries only what this run produced.
-async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Result<()> {
+async fn run_serve_view(
+    config: AppConfig,
+    addr: &str,
+    duration_secs: u64,
+    archive_path: Option<&str>,
+) -> Result<()> {
     let bind: std::net::SocketAddr = addr
         .parse()
         .with_context(|| format!("--serve-view {addr} is not a HOST:PORT address"))?;
@@ -322,51 +333,71 @@ async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Re
     };
     server_config.validate().context("live view bind refused")?;
 
+    // SS-70: the archive is opened *before* the session runs, because a database
+    // that cannot be opened is a page that would claim an empty archive it never
+    // read. Refusing to start is the honest answer, and it is the same
+    // fail-closed rule the rest of the binary follows.
+    //
+    // The path is `--archive`'s, the same one `--ingest` writes: one database,
+    // one flag. Without it the pages still render and their documents sections
+    // say so, rather than showing an archive nobody opened.
+    let archive = match archive_path {
+        Some(path) => {
+            let archive = rust_news_trading_poc::persistence::DocumentArchive::open(path)
+                .await
+                .with_context(|| format!("cannot open the document archive at {path}"))?;
+            Some(Arc::new(archive))
+        }
+        None => None,
+    };
+
     tracing::info!(%bind, "running demo session before serving the live view");
 
-    let (report, registry) = run_demo_session(config).await?;
+    let (report, published, registry) = run_demo_session(config.clone()).await?;
 
+    // The events go on the ring exactly as the engine published them: every
+    // `EngineEventKind::Decision` carries the headline, the `Score` the scorer
+    // produced and that event's measured receive-to-decision time (SS-71).
+    // Hand-building them from the report is what dropped all three, which is
+    // why the company pages' events section was a named gap; `run_scenario`
+    // already drained the engine's publisher into `published`, so the ring is
+    // seeded straight from that and nothing is rebuilt by hand.
+    //
+    // The publisher is kept for the `/events` stream, but nothing subscribes to
+    // it before the server starts: a subscriber's cursor begins at the current
+    // write position, so events seeded here would never reach a tab that
+    // connects later. Seeding the ring directly is therefore the only thing
+    // that puts this session's decisions on a company page, and no background
+    // drain task is needed — the run is over before the first tab exists.
     let publisher = EventPublisher::new();
-    for line in &report.decisions {
-        publisher.publish(EngineEvent::decision(
-            &line.symbol.to_string(),
-            Uuid::nil(),
-            &line.reason_code,
-            &line.detail,
-            line.signal_buy,
-            None,
-        ));
+    for event in &published {
+        publisher.publish(event.clone());
     }
-    for line in &report.orders {
-        publisher.publish(EngineEvent::order(
-            &line.symbol.to_string(),
-            None,
-            Uuid::nil(),
-            &line.side.to_string(),
-            line.quantity,
-        ));
+
+    let ring = Arc::new(rust_news_trading_poc::company::events::EventRing::new());
+    for event in &published {
+        ring.record(event);
     }
-    for line in &report.closed_positions {
-        publisher.publish(EngineEvent::fill(
-            &line.symbol.to_string(),
-            None,
-            Uuid::nil(),
-            line.exit_price,
-            line.net_pnl,
-            &line.currency,
-        ));
-    }
+
     // The page's drop figure is deliberately **zero**, not the publisher's
-    // counter. Those five rows were seeded into the ring before any tab existed,
-    // so nothing was overwritten on a reader's behalf — the counter counts them
+    // counter. Those rows were seeded into the ring before any tab existed, so
+    // nothing was overwritten on a reader's behalf — the counter counts them
     // because it cannot yet tell a pre-subscriber seed from a slow reader.
-    // Reporting 5 would blame a tab that was never connected. The number starts
+    // Reporting them would blame a tab that was never connected. The number starts
     // meaning "a tab lost events" once T6 makes the stream live.
     let view_state = ViewState::from_session_report(&report, 0);
+
+    // SS-70: the company pages. SS-68 shipped the renderers and the routes and
+    // no caller built a row, so every company route 404'd; this is that caller.
+    let (company_pages, company_rows) =
+        build_company_pages(&config, &report, archive.as_deref()).await?;
+
     tracing::info!(
         decisions = report.decisions.len(),
         orders = report.orders.len(),
         open_positions = report.positions.len(),
+        companies = company_rows.len(),
+        archive = archive_path.is_some(),
         "demo session complete; serving the live view"
     );
 
@@ -376,8 +407,10 @@ async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Re
         Some(ViewHandle {
             state: Arc::new(view_state),
             publisher,
-            company_pages: std::collections::HashMap::new(),
-            company_rows: Vec::new(),
+            documents: archive,
+            events: Some(ring),
+            company_pages,
+            company_rows,
             rendered_at: Utc::now(),
         }),
         bind,
@@ -387,6 +420,21 @@ async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Re
     .await
 }
 
+/// Build the company pages from the config, the finished run and the archive.
+///
+/// The assembly lives in `rust_news_trading_poc::company::build_pages`, next to
+/// the renderers, because an integration test has to be able to call it: a
+/// point-in-time claim nothing can exercise is a claim nothing checks.
+async fn build_company_pages(
+    config: &AppConfig,
+    report: &rust_news_trading_poc::sim::SessionReport,
+    archive: Option<&rust_news_trading_poc::persistence::DocumentArchive>,
+) -> Result<(
+    std::collections::HashMap<String, rust_news_trading_poc::company::CompanyPage>,
+    Vec<rust_news_trading_poc::company::CompanyRow>,
+)> {
+    rust_news_trading_poc::company::build_pages(config, report, archive).await
+}
 /// Run the seeded demo scenario and fold its numbers into a registry.
 ///
 /// Shared by `--serve-metrics` (SS-38) and `--serve-view` (SS-39), because both
@@ -394,10 +442,14 @@ async fn run_serve_view(config: AppConfig, addr: &str, duration_secs: u64) -> Re
 /// errored must not be served as though it were healthy.
 async fn run_demo_session(
     config: AppConfig,
-) -> Result<(rust_news_trading_poc::sim::SessionReport, MetricRegistry)> {
+) -> Result<(
+    rust_news_trading_poc::sim::SessionReport,
+    Vec<rust_news_trading_poc::publish::EngineEvent>,
+    MetricRegistry,
+)> {
     use rust_news_trading_poc::sim::{default_scenario, render, run_scenario};
 
-    let (report, outcome) = run_scenario(config, &default_scenario()).await;
+    let (report, published, outcome) = run_scenario(config, &default_scenario()).await;
     match outcome {
         Ok(()) => {}
         // Report what was decided, then stop: serving a session that failed
@@ -408,7 +460,7 @@ async fn run_demo_session(
         }
     }
 
-    Ok((report.clone(), report.to_metric_registry()))
+    Ok((report.clone(), published, report.to_metric_registry()))
 }
 
 /// Serve until interrupted, for either a fixed window or until Ctrl-C.
@@ -457,7 +509,8 @@ async fn run_sim(config: AppConfig, fixture: Option<std::path::PathBuf>) -> Resu
     tracing::info!(scenario = %path.display(), "starting demo session");
 
     let scenario = Scenario::from_fixture(&path)?;
-    let (report, outcome) = rust_news_trading_poc::sim::run_scenario(config, &scenario).await;
+    let (report, _published, outcome) =
+        rust_news_trading_poc::sim::run_scenario(config, &scenario).await;
 
     print!("{}", render(&report));
 
