@@ -90,6 +90,8 @@ fn one_company_handle() -> ViewHandle {
         company_pages: pages,
         company_rows: vec![novo_row()],
         rendered_at: Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     }
 }
 
@@ -912,6 +914,8 @@ async fn hostile_text_is_escaped_over_the_wire() {
         company_pages: pages,
         company_rows: vec![row],
         rendered_at: Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;
@@ -960,6 +964,8 @@ async fn a_closed_position_shows_its_realised_pnl() {
         company_pages: pages,
         company_rows: vec![novo_row()],
         rendered_at: Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
 
     let (bind, shutdown_tx, serving) = start_server(Some(handle)).await;

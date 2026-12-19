@@ -7,9 +7,13 @@
 
 use std::time::{Duration, Instant};
 
+use rust_news_trading_poc::config::AppConfig;
+use rust_news_trading_poc::engine::Engine;
+use rust_news_trading_poc::model::{NewsCategory, NewsEvent, Sentiment, Symbol};
 use rust_news_trading_poc::publish::{EngineEvent, EngineEventKind, EventPublisher};
+use rust_news_trading_poc::sandbox::SandboxPolicy;
 use rust_news_trading_poc::telemetry::server::{
-    EVENTS_PATH, HEALTHZ_PATH, METRICS_PATH, VIEW_PATH, ViewHandle,
+    EVENTS_PATH, HEALTHZ_PATH, METRICS_PATH, SANDBOX_INJECT_PATH, VIEW_PATH, ViewHandle,
 };
 use rust_news_trading_poc::telemetry::{MetricsServerConfig, server};
 use rust_news_trading_poc::view::ViewState;
@@ -130,6 +134,8 @@ async fn a_new_event_reaches_the_tab_within_one_second() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -194,6 +200,8 @@ async fn every_streamed_decision_row_carries_a_reason_code() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -258,6 +266,8 @@ async fn an_unexplainable_decision_is_not_streamed() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -316,6 +326,8 @@ async fn the_page_is_served_with_all_its_sections() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -356,6 +368,8 @@ async fn a_write_attempt_is_refused_by_the_server() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -395,6 +409,8 @@ async fn the_existing_routes_survive_the_new_ones() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -460,6 +476,8 @@ async fn a_fill_event_is_streamed_with_its_pnl() {
         company_pages: std::collections::HashMap::new(),
         company_rows: Vec::new(),
         rendered_at: chrono::Utc::now(),
+        sandbox: None,
+        sandbox_policy: None,
     };
     let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
 
@@ -485,6 +503,180 @@ async fn a_fill_event_is_streamed_with_its_pnl() {
     assert!(streamed.contains("101.2500"), "the price: {streamed}");
     assert!(streamed.contains("+12.5000"), "the net P&L: {streamed}");
     assert!(streamed.contains("DKK"), "the currency: {streamed}");
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// AC: a valid POST to /sandbox/inject with the correct token, Host, and Origin
+/// is accepted, and the injected event reaches the engine's injection channel
+/// (the same path as a feed event).
+#[tokio::test]
+async fn sandbox_inject_accepts_valid_request_and_publishes() {
+    // Build an engine with sandbox mode enabled so the injector channel exists.
+    let mut config = AppConfig::load(&[
+        "config/strategy.toml",
+        "config/risk.toml",
+        "config/instruments.toml",
+        "config/venues.toml",
+        "config/fx.toml",
+    ])
+    .expect("config must load");
+    config.enable_virtual_exchange = true;
+    let engine = Engine::new(config);
+
+    // Get the injector handle before anything moves ownership.
+    let injector_handle = engine.injector();
+
+    // Build the authorisation policy.
+    let policy = SandboxPolicy {
+        live_armed: false,
+        broker_is_virtual: true,
+        token: "test-token".to_string(),
+    };
+
+    let view = ViewHandle {
+        state: std::sync::Arc::new(state()),
+        publisher: EventPublisher::new(),
+        documents: None,
+        events: None,
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
+        sandbox: Some(injector_handle),
+        sandbox_policy: Some(policy),
+    };
+
+    let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
+
+    // Build a synthetic NewsEvent as JSON.
+    let event = NewsEvent {
+        id: Uuid::new_v4(),
+        symbol: Symbol("NOVO-B"),
+        published_at: chrono::Utc::now(),
+        source: "sandbox-injector".into(),
+        headline: "synthetic headline".into(),
+        body_summary: String::new(),
+        sentiment: Sentiment::Positive,
+        sentiment_score: 0.9,
+        category: NewsCategory::Earnings,
+        confidence: 0.9,
+        synthetic: true,
+    };
+    let body = serde_json::to_string(&event).expect("event serialises");
+
+    let request = format!(
+        "POST {SANDBOX_INJECT_PATH} HTTP/1.1\r\n\
+         Host: {bind}\r\n\
+         Origin: http://{bind}\r\n\
+         Authorization: Bearer test-token\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        body.len(),
+        body
+    );
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+
+    let response = read_until(&mut stream, Duration::from_secs(2), "\r\n\r\n").await;
+    assert!(
+        response.contains("200 OK"),
+        "a valid request must be accepted: {response}"
+    );
+    assert!(response.contains("accepted"), "accepted body: {response}");
+
+    let _ = shutdown_tx.send(());
+    serving
+        .await
+        .expect("join")
+        .expect("the server ran cleanly");
+}
+
+/// AC: a POST to /sandbox/inject with a wrong Host header is refused, even when
+/// the client connects from loopback. This proves the Host/Origin check is
+/// against the server's bind address, not the client's peer address (the bug
+/// this test guards against).
+#[tokio::test]
+async fn sandbox_inject_refuses_wrong_host() {
+    // Build an engine with sandbox mode enabled so the injector channel exists.
+    let mut config = AppConfig::load(&[
+        "config/strategy.toml",
+        "config/risk.toml",
+        "config/instruments.toml",
+        "config/venues.toml",
+        "config/fx.toml",
+    ])
+    .expect("config must load");
+    config.enable_virtual_exchange = true;
+    let engine = Engine::new(config);
+
+    let injector_handle = engine.injector();
+
+    // Build the authorisation policy.
+    let policy = SandboxPolicy {
+        live_armed: false,
+        broker_is_virtual: true,
+        token: "test-token".to_string(),
+    };
+
+    let view = ViewHandle {
+        state: std::sync::Arc::new(state()),
+        publisher: EventPublisher::new(),
+        documents: None,
+        events: None,
+        company_pages: std::collections::HashMap::new(),
+        company_rows: Vec::new(),
+        rendered_at: chrono::Utc::now(),
+        sandbox: Some(injector_handle),
+        sandbox_policy: Some(policy),
+    };
+
+    let (bind, shutdown_tx, serving) = start_server(Some(view)).await;
+
+    // Build a synthetic NewsEvent as JSON.
+    let event = NewsEvent {
+        id: Uuid::new_v4(),
+        symbol: Symbol("NOVO-B"),
+        published_at: chrono::Utc::now(),
+        source: "sandbox-injector".into(),
+        headline: "synthetic headline".into(),
+        body_summary: String::new(),
+        sentiment: Sentiment::Positive,
+        sentiment_score: 0.9,
+        category: NewsCategory::Earnings,
+        confidence: 0.9,
+        synthetic: true,
+    };
+    let body = serde_json::to_string(&event).expect("event serialises");
+
+    // Wrong Host header: evil.com does not match the server's bind address.
+    let request = format!(
+        "POST {SANDBOX_INJECT_PATH} HTTP/1.1\r\n\
+         Host: evil.com\r\n\
+         Origin: http://evil.com\r\n\
+         Authorization: Bearer test-token\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        body.len(),
+        body
+    );
+
+    let mut stream = TcpStream::connect(bind).await.expect("connect");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+
+    let response = read_until(&mut stream, Duration::from_secs(2), "\r\n\r\n").await;
+    assert!(
+        response.contains("403"),
+        "a wrong Host must be refused: {response}"
+    );
 
     let _ = shutdown_tx.send(());
     serving

@@ -761,6 +761,11 @@ pub struct AppConfig {
     /// `BRIEFING_STALE`; a missing briefing causes `BRIEFING_MISSING`.
     #[serde(default = "default_max_briefing_age_hours")]
     pub max_briefing_age_hours: u64,
+    /// Per-process token required for sandbox injection (SS-40 / W4).
+    /// Read from `POC_SANDBOX_TOKEN` at startup. When unset, sandbox
+    /// injection is refused with `BadToken`.
+    #[serde(default)]
+    pub sandbox_token: Option<String>,
 }
 
 fn default_max_briefing_age_hours() -> u64 {
@@ -846,6 +851,7 @@ impl Default for AppConfig {
             fx: None,
             virtual_exchange: VirtualExchangeConfig::default(),
             max_briefing_age_hours: default_max_briefing_age_hours(),
+            sandbox_token: None,
         }
     }
 }
@@ -982,6 +988,17 @@ pub struct CliConfig {
     /// rather than through two flags that could disagree.
     #[arg(long, value_name = "PATH")]
     pub archive: Option<String>,
+
+    /// Serve the sandbox injection endpoint on `ADDR` (e.g. `127.0.0.1:9091`),
+    /// then exit. Runs the engine with sandbox mode enabled so synthetic events
+    /// pushed through `POST /sandbox/inject` flow through the same decision path
+    /// as real feed events (SS-40 / W4).
+    ///
+    /// Requires `POC_SANDBOX_TOKEN` to be set; every injection must carry it.
+    /// Only accepts connections from loopback. Rejects requests when live is
+    /// armed or the broker backend is not the virtual exchange (SS-40).
+    #[arg(long, value_name = "ADDR")]
+    pub serve_sandbox: Option<String>,
 
     /// Rebuild every instrument rather than only the ones that gained a
     /// document. For a first run, or after a schema change.
