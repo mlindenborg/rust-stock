@@ -34,6 +34,9 @@ pub enum ReasonCode {
     BriefingStale,
     /// No briefing exists for this instrument at all (SS-69 / D4).
     BriefingMissing,
+    /// The event is older than the configured age budget (SS-69 / SS-34).
+    /// Trading on stale data is fail-closed.
+    ScorerStale,
 }
 
 impl ReasonCode {
@@ -60,6 +63,7 @@ impl ReasonCode {
             Self::ScorerError => "SCORER_ERROR",
             Self::BriefingStale => "BRIEFING_STALE",
             Self::BriefingMissing => "BRIEFING_MISSING",
+            Self::ScorerStale => "SCORER_STALE",
         }
     }
 
@@ -114,6 +118,7 @@ mod tests {
             ReasonCode::ScorerError,
             ReasonCode::BriefingStale,
             ReasonCode::BriefingMissing,
+            ReasonCode::ScorerStale,
         ] {
             assert_eq!(code.to_string(), code.as_str());
         }

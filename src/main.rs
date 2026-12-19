@@ -758,6 +758,9 @@ async fn run_capture_only(config: AppConfig, duration_secs: u64) -> Result<()> {
                 rules_to_submit_us: None,
                 submit_to_ack_us: None,
                 ack_to_fill_us: None,
+                scorer_queue_wait_us: None,
+                scorer_inference_us: None,
+                scorer_total_us: None,
             };
             latency_tracker.record(latency);
 

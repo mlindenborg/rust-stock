@@ -68,6 +68,9 @@ fn process_one_event() -> ProcessedEvent {
         rules_to_submit_us: Some(finished_at.micros_since(rules_started)),
         submit_to_ack_us: None,
         ack_to_fill_us: None,
+        scorer_queue_wait_us: None,
+        scorer_inference_us: None,
+        scorer_total_us: None,
     };
 
     ProcessedEvent {
@@ -137,6 +140,9 @@ fn an_event_with_trailing_none_segments_sums_available() {
         rules_to_submit_us: Some(3_000),
         submit_to_ack_us: None,
         ack_to_fill_us: None,
+        scorer_queue_wait_us: None,
+        scorer_inference_us: None,
+        scorer_total_us: None,
     };
     assert_eq!(snapshot.end_to_end_us(), Some(7_000));
     assert_eq!(snapshot.to_string(), "7.000ms");
@@ -250,6 +256,9 @@ fn percentiles_describe_completed_events_only() {
             rules_to_submit_us: Some(micros),
             submit_to_ack_us: None,
             ack_to_fill_us: None,
+            scorer_queue_wait_us: None,
+            scorer_inference_us: None,
+            scorer_total_us: None,
         });
     }
     // An incomplete event (no segments) must not drag the percentile toward zero.

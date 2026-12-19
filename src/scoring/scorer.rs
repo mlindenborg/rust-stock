@@ -34,6 +34,14 @@ pub trait Scorer: Send + Sync + fmt::Debug {
     /// Returning [`ScoreOutcome::Timeout`] is the correct way to honour it — a
     /// backend must never block past the deadline it was handed.
     async fn score(&self, request: &ScoreRequest, deadline: Duration) -> ScoreOutcome;
+
+    /// Inference time of the last scored event, in microseconds.
+    ///
+    /// Defaults to zero for backends that do not track inference time.
+    #[must_use]
+    fn last_inference_us(&self) -> u64 {
+        0
+    }
 }
 
 /// The deterministic rules backend: the current evaluator, behind the trait.

@@ -10,6 +10,7 @@
 //!   baseline and fallback (story SS-25 / ticket L1).
 //! - [`stage`] — the queue and per-event deadline, and the fail-closed NO-BUY
 //!   path every non-`Scored` outcome takes.
+//! - [`llm_scorer`] — the encoder/LLM backend (story SS-34 / ticket L10).
 //!
 //! The shape is fixed so a backend cannot break it: the trait takes a
 //! `&ScoreRequest` and a deadline and returns a `ScoreOutcome`, so a backend
@@ -22,6 +23,7 @@
 
 pub mod bench_matrix;
 pub mod contracts;
+pub mod llm_scorer;
 pub mod scorer;
 pub mod stage;
 
@@ -30,5 +32,6 @@ pub use bench_matrix::{
     render_table, run_cell,
 };
 pub use contracts::{Score, ScoreError, ScoreOutcome, ScoreRequest};
+pub use llm_scorer::{LlmScorer, LlmScorerConfig};
 pub use scorer::{RulesScorer, Scorer};
 pub use stage::{ScoringStage, StageConfig, StageError, refusal_reason};

@@ -47,7 +47,8 @@ use crate::positions::{
 use crate::publish::{EngineEvent, EventPublisher};
 use crate::risk::{CircuitBreaker, GovernorSnapshot, PreTradePolicy, RiskGovernor, RiskLimits};
 use crate::scoring::{
-    RulesScorer, Score, ScoreRequest, Scorer, ScoringStage, StageConfig, refusal_reason,
+    LlmScorer, LlmScorerConfig, RulesScorer, Score, ScoreRequest, Scorer, ScoringStage,
+    StageConfig, refusal_reason,
 };
 use crate::strategy::{Evaluator, EvaluatorThresholds, ReasonCode};
 use crate::telemetry::metric_registry::{
@@ -469,11 +470,14 @@ impl Engine {
         match config.scorer.backend {
             ScorerBackend::Rules => Arc::new(RulesScorer::new(thresholds)),
             ScorerBackend::Encoder | ScorerBackend::Llm => {
-                tracing::error!(
-                    backend = %config.scorer.backend,
-                    "scorer backend is not implemented; falling back to the rules baseline"
-                );
-                Arc::new(RulesScorer::new(thresholds))
+                let scorer_config = LlmScorerConfig {
+                    max_event_age_ms: config.scorer.max_event_age_ms,
+                    hot_tier_size: config.scorer.hot_tier_size as usize,
+                    circuit_breaker_threshold: config.scorer.circuit_breaker_threshold.max(1),
+                    circuit_breaker_cooldown_ms: config.scorer.circuit_breaker_cooldown_ms,
+                };
+                let scorer = LlmScorer::new(scorer_config);
+                Arc::new(scorer)
             }
         }
     }
@@ -1165,6 +1169,7 @@ impl Engine {
         // not final before this point, so measuring earlier would report the
         // pre-bridge number as the whole one.
         let decision_us = Mono::now().micros_since(received_at);
+        let scorer_inference_us = score.as_ref().map(|s| s.latency_us);
         let (reason_code, detail) = Self::decision_code_and_detail(&decision);
         self.publisher.publish(EngineEvent::scored_decision(
             event.symbol.as_str(),
@@ -1211,12 +1216,26 @@ impl Engine {
             (None, None)
         };
 
+        // Scorer timing: queue wait from the stage, inference from the score.
+        let scorer_queue_wait_us = if scoring.last_queue_wait_us() > 0 {
+            Some(scoring.last_queue_wait_us())
+        } else {
+            None
+        };
+        let scorer_total_us = match (scorer_queue_wait_us, scorer_inference_us) {
+            (Some(q), Some(i)) => Some(q + i),
+            _ => None,
+        };
+
         self.latency.record(LatencySnapshot {
             event_id: event.id,
             feed_to_rules_us: Some(rules_started.micros_since(received_at)),
             rules_to_submit_us: Some(Mono::now().micros_since(rules_started)),
             submit_to_ack_us,
             ack_to_fill_us,
+            scorer_queue_wait_us,
+            scorer_inference_us,
+            scorer_total_us,
         });
     }
 
