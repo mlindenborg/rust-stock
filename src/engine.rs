@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::briefing::store::BriefingStore;
 use crate::cache::{InstrumentCache, QuoteSlots};
 use crate::clock::Mono;
-use crate::config::{AppConfig, ScorerBackend};
+use crate::config::{AppConfig, ScorerBackend, live_arming_present};
 use crate::execution::{Ack, Broker, ExecutionHandle, ExecutionTask, Intent, Lane, PaperBroker};
 use crate::feeds::market_data::MarketDataFeed;
 use crate::feeds::news::NewsFeed;
@@ -72,12 +72,57 @@ pub enum EngineError {
     Runtime(String),
 }
 
+/// The outcome of pushing a synthetic event into the injection channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectorOutcome {
+    /// The event was accepted into the channel and will be processed.
+    Accepted,
+    /// The channel is full; the event was not accepted.
+    Full,
+    /// Sandbox mode is not enabled; no channel exists.
+    Refused,
+}
+
+/// A handle for pushing synthetic events into the engine (SS-75).
+///
+/// Cloned from the engine's sender, so a handle can be handed to the HTTP
+/// layer without giving it access to the engine itself. Pushes are
+/// non-blocking: a full channel returns `Full` rather than waiting.
+#[derive(Clone, Debug)]
+pub struct InjectorHandle {
+    sender: Option<mpsc::Sender<NewsEvent>>,
+}
+
+impl InjectorHandle {
+    /// Push a pre-built event into the channel, without blocking.
+    ///
+    /// Returns `Refused` when sandbox mode is not enabled, `Full` when the
+    /// channel is at capacity, and `Accepted` when the event was queued.
+    #[must_use]
+    pub fn try_inject(&self, event: NewsEvent) -> InjectorOutcome {
+        match &self.sender {
+            Some(sender) => match sender.try_send(event) {
+                Ok(()) => InjectorOutcome::Accepted,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => InjectorOutcome::Full,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => InjectorOutcome::Refused,
+            },
+            None => InjectorOutcome::Refused,
+        }
+    }
+}
+
 /// The trading engine.
 /// Depth of the two execution lanes (T6).
 ///
 /// Small on purpose. A deep queue would let the decision stage run far ahead
 /// of the venue, which hides a slow venue instead of surfacing it.
 const LANE_DEPTH: usize = 64;
+
+/// Depth of the sandbox injection channel (SS-75).
+///
+/// Bounded so a flood of injected events cannot grow memory without limit.
+/// A full channel refuses the push; the decision stage is never blocked.
+const INJECTOR_CHANNEL_DEPTH: usize = 64;
 
 pub struct Engine {
     config: AppConfig,
@@ -166,6 +211,16 @@ pub struct Engine {
     /// Until now nothing constructed one, so decisions were never published and
     /// the live view had no per-event rows to read.
     publisher: EventPublisher,
+    /// The bounded injection channel's sender, for the HTTP layer to push
+    /// synthetic events into the running engine (SS-75).
+    ///
+    /// `None` when sandbox mode is not enabled: live is armed, or the broker
+    /// backend is not the virtual exchange. A refused channel has no sender,
+    /// so every push attempt returns `InjectorOutcome::Refused`.
+    injector_sender: Option<mpsc::Sender<NewsEvent>>,
+    /// The bounded injection channel's receiver, consumed by `run` and added
+    /// to its `select!` as one more event source.
+    injector_receiver: Option<mpsc::Receiver<NewsEvent>>,
     /// The monotonic zero a score request's `t_recv_mono` is measured from
     /// (SS-71).
     ///
@@ -265,6 +320,18 @@ impl Engine {
         // one owner of it.
         let (broker, simulator) = Self::select_broker(&config);
 
+        // SS-75: the sandbox injection channel exists only when sandbox mode
+        // is enabled: the broker is the virtual exchange and live is not armed.
+        // A disabled or refused channel has no sender, so push attempts are
+        // always refused rather than silently dropped.
+        let sandbox_enabled = simulator.is_some() && !live_arming_present();
+        let (injector_sender, injector_receiver) = if sandbox_enabled {
+            let (tx, rx) = mpsc::channel(INJECTOR_CHANNEL_DEPTH);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let evaluator = Evaluator::from_config(&config);
         // SS-71: the scorer, finally wired. The backend is a config question
         // `ScorerConfig::validate` has already answered, so an unimplemented
@@ -337,6 +404,8 @@ impl Engine {
             briefing_stale_count: 0,
             briefing_missing_count: 0,
             publisher: EventPublisher::new(),
+            injector_sender,
+            injector_receiver,
             started_at: Mono::now(),
             execution: None,
             in_flight: HashMap::new(),
@@ -424,6 +493,18 @@ impl Engine {
     #[must_use]
     pub fn publisher(&self) -> &EventPublisher {
         &self.publisher
+    }
+
+    /// The sandbox injection handle (SS-75).
+    ///
+    /// `None` when sandbox mode is not enabled: live is armed, or the broker
+    /// backend is not the virtual exchange. Pushing through a refused handle
+    /// always returns `InjectorOutcome::Refused`.
+    #[must_use]
+    pub fn injector(&self) -> InjectorHandle {
+        InjectorHandle {
+            sender: self.injector_sender.clone(),
+        }
     }
 
     /// Replace the scoring backend (SS-71).
@@ -714,6 +795,11 @@ impl Engine {
         let quote_feed_closed = Arc::clone(&self.quote_feed_closed);
         let mut news_exhausted = false;
 
+        // SS-75: the injection channel's receiver, taken out of the engine so
+        // the select! loop can park on it. When sandbox mode is not enabled
+        // this future pends forever, so the arm never fires.
+        let mut injector_rx = self.injector_receiver.take();
+
         // The task that owns the venue from here on (T6). One channel pair,
         // two lanes, and the exit lane drains first.
         //
@@ -755,6 +841,17 @@ impl Engine {
 
             let next_deadline = self.deadlines.peek();
 
+            // SS-75: the injection channel's receiver, borrowed (not moved) so
+            // the future can be recreated each iteration. `recv()` needs `&mut`
+            // so the binding stays `mut`. When sandbox mode is not enabled this
+            // pends forever, so the arm never fires.
+            let injector_fut = async {
+                match &mut injector_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+
             // Nothing left to do: no news coming, no positions to wait for.
             //
             // Checked before parking rather than only after an arm fires: an exit
@@ -787,7 +884,7 @@ impl Engine {
                 news = news_rx.recv(), if !news_exhausted => {
                     match news {
                         Some(event) => {
-                                    self.process_news_event(event, &execution, &scoring).await
+                                    self.process_news_event(event, &execution, &scoring, false).await
                                 }
                         None => {
                             // The feed is done. Waiting for a deadline is only
@@ -800,6 +897,16 @@ impl Engine {
                                     news_exhausted = true;
                             tracing::info!("news feed exhausted; serving exit deadlines while quotes continue");
                         }
+                    }
+                }
+
+                // SS-75: a synthetic event pushed through the injection channel
+                // takes the same path as a feed event — same gates, same scorer,
+                // same publisher — but is never written to capture or durable
+                // audit (AC4).
+                event = injector_fut => {
+                    if let Some(event) = event {
+                        self.process_news_event(event, &execution, &scoring, true).await;
                     }
                 }
 
@@ -882,11 +989,17 @@ impl Engine {
     /// Extracted from the run loop when the loop became a `select!` over three
     /// sources (SS-50). The per-event order is the architecture: exits, then
     /// the cheapest gate, then the rules, then the scorer, then the money.
+    ///
+    /// When `synthetic` is true the event came through the sandbox injection
+    /// channel rather than a live feed. It takes the same path through gates,
+    /// scorer and publisher, but is never written to capture or durable audit
+    /// (SS-75 AC4).
     async fn process_news_event(
         &mut self,
         event: NewsEvent,
         execution: &ExecutionHandle,
         scoring: &ScoringStage,
+        synthetic: bool,
     ) {
         // Stage timing starts here, before anything else touches the event,
         // because "local receive" is the zero point for every spec §9 metric.
@@ -911,8 +1024,10 @@ impl Engine {
 
         // Audit failures must never break the trading loop: the order path is
         // worth more than the record, so the error is counted rather than
-        // propagated.
-        if let Err(err) = self.audit.record(AuditRecord::Event(event.clone())) {
+        // propagated. Synthetic events are never written to capture or the
+        // durable audit (SS-75 AC4); they live in the in-memory event stream only.
+        let audit_result = (!synthetic).then(|| self.audit.record(AuditRecord::Event(event.clone())));
+        if let Some(Err(err)) = audit_result {
             self.audit_failures += 1;
             tracing::error!(error = %err, "audit write failed for news event");
         }
@@ -3368,5 +3483,272 @@ mod tests {
     /// How many allocations this thread has made.
     fn allocations() -> usize {
         THREAD_ALLOCATIONS.with(std::cell::Cell::get)
+    }
+
+    // ------------------------------------------------------------------
+    // SS-75: Sandbox injection channel into Engine::run
+    // ------------------------------------------------------------------
+
+    /// Serialises the SS-75 tests so the `POC_ARM_LIVE` environment
+    /// manipulation in the live-armed case cannot leak into a concurrently
+    /// running test.
+    static SS75_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A config with the virtual exchange enabled, so sandbox mode is available.
+    fn sandbox_config() -> AppConfig {
+        let mut config = tradable_config();
+        config.enable_virtual_exchange = true;
+        config
+    }
+
+    /// A synthetic event targeting NOVO-B, an existing allowed instrument.
+    fn synthetic_event() -> NewsEvent {
+        NewsEvent {
+            id: Uuid::new_v4(),
+            symbol: Symbol("NOVO-B"),
+            published_at: chrono::Utc::now(),
+            source: "sandbox-injector".into(),
+            headline: "synthetic headline".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.9,
+            category: NewsCategory::Earnings,
+            confidence: 0.9,
+            synthetic: true,
+        }
+    }
+
+    /// AC1: a synthetic event pushed into the channel produces a decision
+    /// through `Engine::run`, the same code path as a feed event.
+    #[tokio::test]
+    async fn a_synthetic_event_produces_a_decision_through_the_engine() {
+        let mut engine = {
+            let _guard = SS75_TEST_MUTEX.lock().unwrap();
+            Engine::new(sandbox_config())
+        };
+        let handle = engine.injector();
+
+        let event = synthetic_event();
+        assert_eq!(
+            handle.try_inject(event.clone()),
+            InjectorOutcome::Accepted,
+            "the channel must accept the push"
+        );
+
+        let mut rows = engine.publisher().subscribe();
+
+        // Empty feeds: the only event is the injected one.
+        let news: Arc<dyn crate::feeds::news::NewsFeed> =
+            Arc::new(InMemoryNewsFeed::new("scoring-news", vec![]));
+        let quotes: Arc<dyn crate::feeds::market_data::MarketDataFeed> =
+            Arc::new(InMemoryQuoteFeed::new("scoring-quotes", vec![]));
+
+        engine.run(news, quotes).await.expect("engine completes");
+
+        let drained = drain(&mut rows);
+        let decisions: Vec<_> = drained
+            .into_iter()
+            .filter(|e| matches!(e.kind, EngineEventKind::Decision { .. }))
+            .collect();
+        assert!(
+            !decisions.is_empty(),
+            "injected event must produce a decision"
+        );
+
+        let EngineEventKind::Decision { headline, .. } = &decisions[0].kind else {
+            panic!("expected a decision row");
+        };
+        assert_eq!(headline.as_deref(), Some("synthetic headline"));
+    }
+
+    /// AC2: with live armed, no channel is constructed and a push is refused.
+    #[tokio::test]
+    async fn a_live_armed_engine_refuses_injection() {
+        let engine = {
+            let _guard = SS75_TEST_MUTEX.lock().unwrap();
+            unsafe { std::env::set_var("POC_ARM_LIVE", "1") };
+            let engine = Engine::new(sandbox_config());
+            unsafe { std::env::remove_var("POC_ARM_LIVE") };
+            engine
+        };
+        let handle = engine.injector();
+        assert_eq!(
+            handle.try_inject(synthetic_event()),
+            InjectorOutcome::Refused,
+            "push must be refused when live is armed"
+        );
+    }
+
+    /// AC2: with a non-virtual broker backend, no channel is constructed.
+    #[tokio::test]
+    async fn a_non_virtual_broker_refuses_injection() {
+        let engine = {
+            let _guard = SS75_TEST_MUTEX.lock().unwrap();
+            let config = tradable_config(); // enable_virtual_exchange defaults to false
+            Engine::new(config)
+        };
+        let handle = engine.injector();
+        assert_eq!(
+            handle.try_inject(synthetic_event()),
+            InjectorOutcome::Refused,
+            "push must be refused when the broker is not virtual"
+        );
+    }
+
+    /// AC3: a full channel refuses the push and the decision stage is never blocked.
+    #[tokio::test]
+    async fn a_full_channel_refuses_the_push() {
+        let mut engine = {
+            let _guard = SS75_TEST_MUTEX.lock().unwrap();
+            Engine::new(sandbox_config())
+        };
+        let handle = engine.injector();
+
+        // Fill the channel to capacity.
+        for _ in 0..INJECTOR_CHANNEL_DEPTH {
+            assert_eq!(
+                handle.try_inject(synthetic_event()),
+                InjectorOutcome::Accepted,
+                "the channel must accept events until full"
+            );
+        }
+
+        // The next push is refused.
+        assert_eq!(
+            handle.try_inject(synthetic_event()),
+            InjectorOutcome::Full,
+            "a full channel must refuse the push"
+        );
+
+        // Run the engine with empty feeds: the injected events are processed
+        // and the loop stops, proving the decision stage was never blocked.
+        let mut rows = engine.publisher().subscribe();
+        let news: Arc<dyn crate::feeds::news::NewsFeed> =
+            Arc::new(InMemoryNewsFeed::new("scoring-news", vec![]));
+        let quotes: Arc<dyn crate::feeds::market_data::MarketDataFeed> =
+            Arc::new(InMemoryQuoteFeed::new("scoring-quotes", vec![]));
+
+        engine
+            .run(news, quotes)
+            .await
+            .expect("engine completes despite full channel");
+
+        let drained = drain(&mut rows);
+        let decisions: Vec<_> = drained
+            .into_iter()
+            .filter(|e| matches!(e.kind, EngineEventKind::Decision { .. }))
+            .collect();
+        assert_eq!(
+            decisions.len(),
+            INJECTOR_CHANNEL_DEPTH,
+            "every injected event must produce a decision"
+        );
+    }
+
+    /// AC4: a synthetic event reaches the publisher tagged `synthetic = true`
+    /// and is not written to the durable audit.
+    #[tokio::test]
+    async fn a_synthetic_event_is_published_but_not_audited() {
+        let mut engine = {
+            let _guard = SS75_TEST_MUTEX.lock().unwrap();
+            Engine::new(sandbox_config())
+        };
+        let handle = engine.injector();
+
+        let event = synthetic_event();
+        assert_eq!(handle.try_inject(event.clone()), InjectorOutcome::Accepted);
+
+        let mut rows = engine.publisher().subscribe();
+
+        let news: Arc<dyn crate::feeds::news::NewsFeed> =
+            Arc::new(InMemoryNewsFeed::new("scoring-news", vec![]));
+        let quotes: Arc<dyn crate::feeds::market_data::MarketDataFeed> =
+            Arc::new(InMemoryQuoteFeed::new("scoring-quotes", vec![]));
+
+        engine.run(news, quotes).await.expect("engine completes");
+
+        let drained = drain(&mut rows);
+        let decisions: Vec<_> = drained
+            .into_iter()
+            .filter(|e| matches!(e.kind, EngineEventKind::Decision { .. }))
+            .collect();
+        assert_eq!(decisions.len(), 1);
+
+        // The published row carries the injected headline, so it reached the
+        // publisher through the same path as a feed event.
+        let EngineEventKind::Decision { headline, .. } = &decisions[0].kind else {
+            panic!("expected a decision row");
+        };
+        assert_eq!(headline.as_deref(), Some("synthetic headline"));
+
+        // And it is NOT in the durable audit.
+        let event_audits: Vec<_> = engine
+            .audit_records()
+            .into_iter()
+            .filter(|r| matches!(r, AuditRecord::Event { .. }))
+            .collect();
+        assert!(
+            event_audits.is_empty(),
+            "synthetic events must not be written to the durable audit"
+        );
+    }
+
+    /// AC5: the hard gates still run first — a synthetic event for an unknown
+    /// symbol is rejected by the allowlist gate before reaching the scorer.
+    #[tokio::test]
+    async fn an_unknown_synthetic_symbol_is_refused_by_the_allowlist_gate() {
+        let mut engine = {
+            let _guard = SS75_TEST_MUTEX.lock().unwrap();
+            Engine::new(sandbox_config())
+        };
+        let handle = engine.injector();
+
+        // A synthetic ticker is not in the universe allowlist.
+        let unknown_event = NewsEvent {
+            id: Uuid::new_v4(),
+            symbol: Symbol("SYN-UNKNOWN"),
+            published_at: chrono::Utc::now(),
+            source: "sandbox-injector".into(),
+            headline: "unknown synthetic".into(),
+            body_summary: String::new(),
+            sentiment: Sentiment::Positive,
+            sentiment_score: 0.9,
+            category: NewsCategory::Earnings,
+            confidence: 0.9,
+            synthetic: true,
+        };
+
+        assert_eq!(
+            handle.try_inject(unknown_event.clone()),
+            InjectorOutcome::Accepted
+        );
+
+        let mut rows = engine.publisher().subscribe();
+
+        let news: Arc<dyn crate::feeds::news::NewsFeed> =
+            Arc::new(InMemoryNewsFeed::new("scoring-news", vec![]));
+        let quotes: Arc<dyn crate::feeds::market_data::MarketDataFeed> =
+            Arc::new(InMemoryQuoteFeed::new("scoring-quotes", vec![]));
+
+        engine.run(news, quotes).await.expect("engine completes");
+
+        let drained = drain(&mut rows);
+        let decisions: Vec<_> = drained
+            .into_iter()
+            .filter(|e| matches!(e.kind, EngineEventKind::Decision { .. }))
+            .collect();
+        assert_eq!(decisions.len(), 1);
+
+        let EngineEventKind::Decision {
+            reason_code, buy, ..
+        } = &decisions[0].kind
+        else {
+            panic!("expected a decision row");
+        };
+        assert_eq!(
+            reason_code, "UNKNOWN_SYMBOL",
+            "the allowlist gate must refuse first"
+        );
+        assert!(!*buy, "an unknown symbol must not buy");
     }
 }
