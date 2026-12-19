@@ -34,8 +34,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::metric_registry::MetricRegistry;
+use crate::engine::{InjectorHandle, InjectorOutcome};
+use crate::model::NewsEvent;
 use crate::publish::EventPublisher;
+use crate::sandbox::SandboxPolicy;
 use crate::view::ViewState;
+
+use serde_json;
 
 /// Route served on `/metrics`.
 pub const METRICS_PATH: &str = "/metrics";
@@ -58,6 +63,9 @@ pub const COMPANY_PATH_PREFIX: &str = "/company/";
 /// The id is the content hash, which is the archive's identity for a document,
 /// so a second route keyed on it is the archive's own key rather than a new one.
 pub const DOCUMENT_PATH_PREFIX: &str = "/document/";
+/// Route for sandbox event injection (SS-40 / W4). Only accepts POST, only
+/// when sandbox mode is enabled and the request passes authorisation.
+pub const SANDBOX_INJECT_PATH: &str = "/sandbox/inject";
 
 /// The Prometheus text exposition `Content-Type`.
 ///
@@ -199,13 +207,16 @@ pub async fn serve(
                 })?;
                 let registry = Arc::clone(&registry);
                 let view = view.clone();
+                let bind = config.bind;
                 // One task per connection: a slow reader must not delay the
                 // next scrape, and a scraper that vanishes mid-read must not
                 // take the accept loop with it. This is also what keeps a
                 // stalled `/events` tab from consuming a connection slot
                 // forever in the accept loop itself.
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, &registry, view.as_ref(), peer).await {
+                    if let Err(err) =
+                        handle_connection(stream, &registry, view.as_ref(), peer, bind).await
+                    {
                         tracing::debug!(%peer, %err, "connection failed");
                     }
                 });
@@ -250,6 +261,18 @@ pub struct ViewHandle {
     pub company_rows: Vec<crate::company::CompanyRow>,
     /// The instant the pages were rendered at, for the ages shown on them.
     pub rendered_at: chrono::DateTime<chrono::Utc>,
+    /// The sandbox injection handle, when sandbox mode is enabled (SS-40 / W4).
+    ///
+    /// `None` when live is armed or the broker is not the virtual exchange. The
+    /// handle is the only way the HTTP route can push synthetic events into the
+    /// running engine.
+    pub sandbox: Option<InjectorHandle>,
+    /// The sandbox authorisation policy, when sandbox mode is enabled (SS-40 / W4).
+    ///
+    /// `None` when live is armed or the broker is not the virtual exchange.
+    /// Checked on every injection request: token, Host, Origin, live arming,
+    /// and virtual-exchange confinement.
+    pub sandbox_policy: Option<SandboxPolicy>,
 }
 
 impl ViewHandle {
@@ -268,32 +291,85 @@ impl ViewHandle {
             company_pages: std::collections::HashMap::new(),
             company_rows: Vec::new(),
             rendered_at: chrono::Utc::now(),
+            sandbox: None,
+            sandbox_policy: None,
         }
     }
 }
 
 /// Read one request, write one response, close.
+///
+/// `bind` is the server's listen address, used to validate Host/Origin headers
+/// for sandbox injection (confinement: an attacker cannot satisfy the check
+/// from a remote IP by echoing their own address back).
+///
+/// The full request (headers plus any `Content-Length` body) is read before
+/// dispatching, so a `POST /sandbox/inject` body is never truncated by a
+/// single small read.
 async fn handle_connection(
     mut stream: TcpStream,
     registry: &RwLock<MetricRegistry>,
     view: Option<&ViewHandle>,
     peer: SocketAddr,
+    bind: SocketAddr,
 ) -> Result<(), MetricsServerError> {
-    // A request line plus headers fits comfortably here. Anything larger is not
-    // a scrape client, and refusing it is the correct answer.
-    let mut buffer = [0u8; 4096];
-    let read = stream
-        .read(&mut buffer)
-        .await
-        .map_err(|e| MetricsServerError::ServingFailed {
-            reason: e.to_string(),
-        })?;
-    if read == 0 {
-        return Ok(());
+    // Phase 1: read headers until we see the blank line ending them.
+    let mut buf = Vec::with_capacity(4096);
+    let mut scratch = [0u8; 1024];
+    loop {
+        let n = stream
+            .read(&mut scratch)
+            .await
+            .map_err(|e| MetricsServerError::ServingFailed {
+                reason: e.to_string(),
+            })?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&scratch[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return respond(&mut stream, 400, "text/plain", "request too large\n", peer).await;
+        }
     }
 
-    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
-    let Some(path) = request_path(&request) else {
+    // Phase 2: if the request carries a Content-Length, read the remaining
+    // body bytes so a POST body is never truncated by the initial read.
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers end with blank line");
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length: usize = headers_str
+        .lines()
+        .filter_map(|line| line.strip_prefix("Content-Length:"))
+        .next()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let headers_len = header_end + 4; // +4 for "\r\n\r\n"
+    let body_remaining = content_length.saturating_sub(buf.len().saturating_sub(headers_len));
+    if body_remaining > 0 {
+        let mut body_buf = vec![0u8; body_remaining];
+        let mut got = 0;
+        while got < body_remaining {
+            let n = stream.read(&mut body_buf[got..]).await.map_err(|e| {
+                MetricsServerError::ServingFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        buf.extend_from_slice(&body_buf[..got]);
+    }
+
+    let request = String::from_utf8_lossy(&buf).to_string();
+    let Some((path, _method)) = request_path(&request) else {
         return respond(&mut stream, 400, "text/plain", "malformed request\n", peer).await;
     };
 
@@ -496,6 +572,18 @@ async fn handle_connection(
                 }
             }
         }
+        // Sandbox injection (SS-40 / W4): POST only, refuses anything else.
+        _ if path == SANDBOX_INJECT_PATH => {
+            handle_sandbox_inject(
+                &mut stream,
+                &request,
+                peer,
+                bind,
+                view.and_then(|v| v.sandbox.as_ref()),
+                view.and_then(|v| v.sandbox_policy.as_ref()),
+            )
+            .await
+        }
         _ => {
             respond(
                 &mut stream,
@@ -506,6 +594,121 @@ async fn handle_connection(
             )
             .await
         }
+    }
+}
+
+/// Handle a sandbox injection request: POST only, authorised via SandboxPolicy,
+/// pushed into the engine's injector channel without blocking.
+async fn handle_sandbox_inject(
+    stream: &mut TcpStream,
+    request: &str,
+    peer: SocketAddr,
+    bind: SocketAddr,
+    handle: Option<&InjectorHandle>,
+    policy: Option<&SandboxPolicy>,
+) -> Result<(), MetricsServerError> {
+    // Parse the request line to get method and path.
+    let mut lines = request.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if method != "POST" || path != SANDBOX_INJECT_PATH {
+        return respond(stream, 405, "text/plain", "method not allowed\n", peer).await;
+    }
+
+    // Authorise before doing anything else: confinement first, authentication
+    // second. Rejects are 403s decided before anything is submitted.
+    let policy = match policy {
+        Some(p) => p,
+        None => {
+            return respond(
+                stream,
+                403,
+                "text/plain",
+                "sandbox injection is not enabled on this endpoint\n",
+                peer,
+            )
+            .await;
+        }
+    };
+
+    // Extract token, Host and Origin from headers.
+    let mut token = None;
+    let mut host = None;
+    let mut origin = None;
+    for line in request.lines().skip(1) {
+        if let Some((key, value)) = line.split_once(':') {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "authorization" => {
+                    if let Some(t) = value.trim().strip_prefix("Bearer ") {
+                        token = Some(t.to_string());
+                    }
+                }
+                "host" => host = Some(value.trim().to_string()),
+                "origin" => origin = Some(value.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let token = match token {
+        Some(t) => t,
+        None => {
+            return respond(
+                stream,
+                403,
+                "text/plain",
+                "sandbox injection: missing or incorrect token\n",
+                peer,
+            )
+            .await;
+        }
+    };
+    let host = host.as_deref().unwrap_or("");
+    let origin = origin.as_deref().unwrap_or("");
+    let bind = bind.to_string();
+
+    if let Err(refusal) = policy.authorise(&token, host, origin, &bind) {
+        return respond(
+            stream,
+            refusal.status(),
+            "text/plain",
+            refusal.reason(),
+            peer,
+        )
+        .await;
+    }
+
+    let handle = match handle {
+        Some(h) => h,
+        None => {
+            return respond(
+                stream,
+                403,
+                "text/plain",
+                "sandbox injection is not enabled on this endpoint\n",
+                peer,
+            )
+            .await;
+        }
+    };
+
+    // Find the body: everything after the first blank line.
+    let body = match request.find("\r\n\r\n") {
+        Some(idx) => &request[idx + 4..],
+        None => "",
+    };
+
+    let event: NewsEvent = match serde_json::from_str(body) {
+        Ok(e) => e,
+        Err(_) => return respond(stream, 400, "text/plain", "invalid event JSON\n", peer).await,
+    };
+
+    match handle.try_inject(event) {
+        InjectorOutcome::Accepted => respond(stream, 200, "text/plain", "accepted\n", peer).await,
+        InjectorOutcome::Full => respond(stream, 429, "text/plain", "channel full\n", peer).await,
+        InjectorOutcome::Refused => respond(stream, 403, "text/plain", "refused\n", peer).await,
     }
 }
 
@@ -572,21 +775,24 @@ async fn stream_events(
 /// different way than eviction does.
 const PER_INSTRUMENT_EVENTS: usize = crate::company::events::PER_INSTRUMENT_LIMIT;
 
-/// The path from a request line, if it is a well-formed `GET`.
+/// The path and method from a request line.
 ///
-/// Only `GET` is honoured: a metrics endpoint has no writes, and answering a
-/// `POST` as though it were a scrape is how a debug endpoint becomes an
-/// actuator.
-fn request_path(request: &str) -> Option<String> {
+/// Only `GET` is honoured for read routes, and `POST` only for
+/// `/sandbox/inject`. Anything else is rejected: a metrics endpoint has no
+/// writes beyond the sandbox injector, and answering a `POST` as though it were
+/// a scrape is how a debug endpoint becomes an actuator.
+fn request_path(request: &str) -> Option<(String, String)> {
     let line = request.lines().next()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?;
-    if method != "GET" {
-        return None;
-    }
     // Strip a query string: a scraper may add `?x=1` for cache-busting.
     let target = parts.next()?;
-    Some(target.split('?').next().unwrap_or(target).to_string())
+    let path = target.split('?').next().unwrap_or(target).to_string();
+    match method {
+        "GET" => Some((path, method.to_string())),
+        "POST" if path == SANDBOX_INJECT_PATH => Some((path, method.to_string())),
+        _ => None,
+    }
 }
 
 /// Write one HTTP/1.1 response with `Content-Length` and close.
@@ -960,7 +1166,7 @@ mod tests {
             .expect("client writes a request");
         client.flush().await.expect("flush");
 
-        let result = handle_connection(server, &registry, None, peer).await;
+        let result = handle_connection(server, &registry, None, peer, addr).await;
         assert!(
             matches!(
                 result,

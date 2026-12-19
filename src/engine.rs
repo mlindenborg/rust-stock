@@ -858,7 +858,12 @@ impl Engine {
             // whose ack lands in the drain at the top of this iteration would
             // otherwise leave the select with every arm pending, and the loop
             // would sleep forever with nothing left to wait for.
-            if news_exhausted && self.deadlines.is_empty() {
+            //
+            // In sandbox mode (SS-40 / SS-75) the injector channel is open, so
+            // the loop must keep running to accept injected events even when the
+            // news feed is exhausted and there are no deadlines. The injector
+            // arm will fire when an event is pushed; otherwise the loop waits.
+            if news_exhausted && self.deadlines.is_empty() && self.injector_sender.is_none() {
                 tracing::info!("no positions remain and no news is coming; stopping");
                 break;
             }
@@ -1026,7 +1031,8 @@ impl Engine {
         // worth more than the record, so the error is counted rather than
         // propagated. Synthetic events are never written to capture or the
         // durable audit (SS-75 AC4); they live in the in-memory event stream only.
-        let audit_result = (!synthetic).then(|| self.audit.record(AuditRecord::Event(event.clone())));
+        let audit_result =
+            (!synthetic).then(|| self.audit.record(AuditRecord::Event(event.clone())));
         if let Some(Err(err)) = audit_result {
             self.audit_failures += 1;
             tracing::error!(error = %err, "audit write failed for news event");

@@ -23,9 +23,13 @@ use rust_news_trading_poc::briefing::{
 };
 use rust_news_trading_poc::capture::{AsyncCaptureConfig, AsyncCaptureLayer};
 use rust_news_trading_poc::config::{MarketDataMode, live_arming_present};
+use rust_news_trading_poc::feeds::in_memory::{InMemoryNewsFeed, InMemoryQuoteFeed};
+use rust_news_trading_poc::feeds::market_data::MarketDataFeed;
+use rust_news_trading_poc::feeds::news::NewsFeed;
 use rust_news_trading_poc::ingest::{IngestError, IngestPlan, RunSummary, run_with_summary};
 use rust_news_trading_poc::model::instrument::InstrumentId;
 use rust_news_trading_poc::publish::EventPublisher;
+use rust_news_trading_poc::sandbox::SandboxPolicy;
 use rust_news_trading_poc::telemetry::metric_registry::MetricRegistry;
 use rust_news_trading_poc::telemetry::metrics::{LatencySnapshot, LatencyTracker};
 use rust_news_trading_poc::telemetry::server::{MetricsServerConfig, ViewHandle};
@@ -33,7 +37,7 @@ use rust_news_trading_poc::venues::VenueMic;
 use rust_news_trading_poc::view::ViewState;
 use rust_news_trading_poc::{
     AppConfig, CliConfig, DeterministicQuoteFeed, Engine, FixtureNewsFeed, HttpPollFeed,
-    HttpQuoteFeed, MarketDataFeed, MarketDataOptions, NewsFeed, NewsFeedOptions, VERSION,
+    HttpQuoteFeed, MarketDataOptions, NewsFeedOptions, VERSION,
 };
 
 #[tokio::main]
@@ -81,6 +85,15 @@ async fn main() -> Result<()> {
             cli.archive.as_deref(),
         )
         .await;
+    }
+
+    // SS-40 / W4: serve the sandbox injection endpoint. Runs the engine with
+    // sandbox mode enabled so synthetic events pushed through
+    // `POST /sandbox/inject` flow through the same decision path as real feed
+    // events. The injector handle is attached to the view so the HTTP route can
+    // push events into the running engine.
+    if let Some(addr) = cli.serve_sandbox.as_deref() {
+        return run_serve_sandbox(config, addr, cli.serve_duration_secs).await;
     }
 
     // SS-67 / D1: one nightly ingestion pass, then exit. The scheduler decides
@@ -424,10 +437,91 @@ async fn run_serve_view(
             company_pages,
             company_rows,
             rendered_at: Utc::now(),
+            sandbox: None,
+            sandbox_policy: None,
         }),
         bind,
         duration_secs,
         "live view",
+    )
+    .await
+}
+
+/// Serve the sandbox injection endpoint (SS-40 / W4).
+///
+/// Runs the engine with sandbox mode enabled so synthetic events pushed
+/// through `POST /sandbox/inject` flow through the same decision path as real
+/// feed events. The injector handle and authorisation policy are attached to
+/// the view so the HTTP route can push events into the running engine.
+async fn run_serve_sandbox(config: AppConfig, addr: &str, duration_secs: u64) -> Result<()> {
+    let bind: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("--serve-sandbox {addr} is not a HOST:PORT address"))?;
+
+    // Sandbox mode requires the virtual exchange broker: the injector channel
+    // is only constructed when the broker is VirtualExchange.
+    let uses_virtual = config.uses_virtual_exchange();
+    if !uses_virtual {
+        return Err(anyhow::anyhow!(
+            "--serve-sandbox requires enable_virtual_exchange = true (or --enable-virtual-exchange)"
+        ));
+    }
+
+    let server_config = MetricsServerConfig {
+        bind,
+        ..Default::default()
+    };
+    server_config.validate().context("sandbox bind refused")?;
+
+    tracing::info!(%bind, "starting sandbox injection endpoint");
+
+    // Extract sandbox config before config is moved into the engine.
+    let sandbox_token = config.sandbox_token.as_deref().unwrap_or("").to_string();
+
+    // Build the engine with sandbox mode enabled. The injector channel is
+    // constructed only when the broker is virtual and live is not armed.
+    let mut engine = Engine::new(config);
+
+    // Get the injector handle before the run: run() takes the receiver but the
+    // sender stays in the engine and can be cloned into the handle.
+    let injector_handle = engine.injector();
+
+    // Build the authorisation policy from config.
+    let policy = SandboxPolicy {
+        live_armed: live_arming_present(),
+        broker_is_virtual: uses_virtual,
+        token: sandbox_token,
+    };
+
+    // Empty feeds: all events come through the injector channel, not the feed.
+    let news: Arc<dyn NewsFeed> = Arc::new(InMemoryNewsFeed::new("sandbox", vec![]));
+    let quotes: Arc<dyn MarketDataFeed> = Arc::new(InMemoryQuoteFeed::new("sandbox", vec![]));
+
+    // Start the engine in the background. It keeps running as long as the
+    // injector channel is open (sandbox mode), waiting for injected events.
+    let _engine_task = tokio::spawn(async move {
+        let _ = engine.run(news, quotes).await;
+    });
+
+    let view_state = Arc::new(ViewState::empty());
+
+    serve_until_shutdown(
+        server_config,
+        Arc::new(std::sync::RwLock::new(MetricRegistry::new())),
+        Some(ViewHandle {
+            state: view_state,
+            publisher: EventPublisher::new(),
+            documents: None,
+            events: None,
+            company_pages: std::collections::HashMap::new(),
+            company_rows: Vec::new(),
+            rendered_at: Utc::now(),
+            sandbox: Some(injector_handle),
+            sandbox_policy: Some(policy),
+        }),
+        bind,
+        duration_secs,
+        "sandbox",
     )
     .await
 }

@@ -493,14 +493,15 @@ impl fmt::Display for InjectionRefusal {
 /// The route reads these from the running process and passes them in, rather
 /// than reaching into a config it should not own: the decisions live here so
 /// they are testable without a server, a broker, or a config file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxPolicy {
     /// Whether live trading is armed (spec §10).
     pub live_armed: bool,
     /// Whether the configured broker is the virtual exchange.
     pub broker_is_virtual: bool,
-    /// The per-process token a request must carry.
-    pub token: &'static str,
+    /// The per-process token a request must carry. Read from `POC_SANDBOX_TOKEN`
+    /// at startup; when unset, every injection is refused as `BadToken`.
+    pub token: String,
 }
 
 impl SandboxPolicy {
@@ -526,7 +527,9 @@ impl SandboxPolicy {
         if !self.broker_is_virtual {
             return Err(InjectionRefusal::BrokerNotVirtual);
         }
-        if supplied_token != self.token {
+        // An empty token means sandbox injection is not configured; refuse all
+        // injections rather than matching an empty bearer value.
+        if self.token.is_empty() || supplied_token != self.token {
             return Err(InjectionRefusal::BadToken);
         }
         if !host_matches(host, bind) {
@@ -605,7 +608,7 @@ mod tests {
         SandboxPolicy {
             live_armed: false,
             broker_is_virtual: true,
-            token: "tok",
+            token: "tok".to_string(),
         }
     }
 
